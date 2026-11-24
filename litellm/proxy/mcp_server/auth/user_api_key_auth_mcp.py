@@ -3519,6 +3519,45 @@ class MCPRequestHandler:
         return False
 
     @staticmethod
+    async def grant_reach(
+        permission: LiteLLM_ObjectPermissionTable,
+        requested: AbstractSet[str],
+        *,
+        team_id: str | None = None,
+        org_id: str | None = None,
+        access_group_ids: Sequence[str] = (),
+    ) -> frozenset[str] | None:
+        """The servers a holder with this permission is admitted to, built with the expansions admission
+        runs on a request: aliases, tag groups, tool permissions, toolsets, then the team and org ceilings.
+        Returns None when nothing restricts the holder (every server is reachable)."""
+        from litellm.proxy.proxy_server import general_settings
+
+        carrier: Final = UserAPIKeyAuth(
+            object_permission=permission,
+            team_id=team_id,
+            org_id=org_id,
+            access_group_ids=list(access_group_ids),
+            requires_fresh_policy=True,
+        )
+        own: Final = frozenset(await MCPRequestHandler._get_allowed_mcp_servers_for_key(carrier))
+        team: Final = frozenset(
+            await MCPRequestHandler._get_allowed_mcp_servers_for_policy(carrier, require_readable_policy=True)
+        )
+        groups: Final = frozenset(await MCPRequestHandler._get_key_access_group_mcp_server_extras(carrier))
+        org: Final = await MCPRequestHandler._get_allowed_mcp_servers_for_org(carrier)
+        if org is None:
+            return frozenset()
+        if not (own or team or groups or org):
+            return None
+        return grant_reachable_servers(
+            key_servers=own,
+            team_servers=team,
+            group_servers=groups,
+            org_servers=org,
+            require_key_access=bool(general_settings.get("require_key_mcp_access_defined", False)),
+        )
+
+    @staticmethod
     async def _get_key_access_group_mcp_server_extras(
         user_api_key_auth: UserAPIKeyAuth | None = None,
     ) -> list[str]:
