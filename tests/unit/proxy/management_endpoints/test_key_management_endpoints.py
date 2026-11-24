@@ -2878,7 +2878,8 @@ async def test_key_window_writers_keep_committed_resets_without_merging_admin_ed
             "window_start": (datetime.fromisoformat(expected_reset) - timedelta(days=1)).isoformat(),
         }, proposed[1],
     ]
-    assert tx.query_raw.await_count == 1
+    key_lock_before_permission_write: Final = 1 if writer == "project" else 0
+    assert tx.query_raw.await_count == 1 + key_lock_before_permission_write
     assert database.tx.return_value.__aexit__.await_count == 1
 
 
