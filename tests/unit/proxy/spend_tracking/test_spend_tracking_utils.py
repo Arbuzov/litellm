@@ -9520,3 +9520,19 @@ def test_invalid_prompt_usage_drops_prefix_hashes_without_losing_the_spend_row(
         "spend_logs_metadata": {**plain, "prefix_block_hashes_status": "token_count_mismatch"},
     }
     assert row["spend"] == original["spend"] == 0.125
+
+
+@pytest.mark.parametrize(
+    ("metadata", "expected"),
+    [
+        pytest.param({"agent_actor_chain": "wlp1agent -> 0oa1service"}, "wlp1agent -> 0oa1service", id="string"),
+        pytest.param({}, None, id="missing"),
+        pytest.param({"agent_actor_chain": ["wlp1agent"]}, None, id="non_string"),
+    ],
+)
+def test_spend_row_stores_string_agent_actor_chain_and_clears_others(
+    metadata: Mapping[str, object], expected: str | None
+) -> None:
+    stored: Final = _stored_spend_metadata("acompletion", {"metadata": metadata})
+    assert stored["agent_actor_chain"] == expected
+
