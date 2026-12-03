@@ -37,7 +37,6 @@ class PeriodEntity:
     entity_type: Litellm_EntityType
     ledger_entity: str
     auth_prefix: str
-    reversal_sql: LiteralString
 
 
 PERIOD_ENTITIES: Final = (
@@ -47,7 +46,6 @@ PERIOD_ENTITIES: Final = (
         Litellm_EntityType.KEY,
         "api_key",
         "user_api_key",
-        'UPDATE "LiteLLM_VerificationToken"' + _SPEND_REVERSAL + "token = $1" + _REVERSAL_WHERE,
     ),
     PeriodEntity(
         "user_list_transactions",
@@ -55,10 +53,6 @@ PERIOD_ENTITIES: Final = (
         Litellm_EntityType.USER,
         "user",
         "user_api_key_user",
-        'UPDATE "LiteLLM_UserTable"'
-        + _SPEND_REVERSAL
-        + "user_id = $1 AND rollover_max_budget IS NULL AND rollover_credit IS NULL"
-        + _REVERSAL_WHERE,
     ),
     PeriodEntity(
         "team_list_transactions",
@@ -66,10 +60,21 @@ PERIOD_ENTITIES: Final = (
         Litellm_EntityType.TEAM,
         "team_id",
         "user_api_key_team",
-        'UPDATE "LiteLLM_TeamTable"' + _SPEND_REVERSAL + "team_id = $1" + _REVERSAL_WHERE,
     ),
 )
-PERIOD_ENTITY_BY_FIELD: Final = MappingProxyType({entity.field: entity for entity in PERIOD_ENTITIES})
+_REVERSAL_SQL: Final[Mapping[BudgetPeriodField, LiteralString]] = MappingProxyType(
+    {
+        "key_list_transactions": 'UPDATE "LiteLLM_VerificationToken"'
+        + _SPEND_REVERSAL
+        + "token = $1"
+        + _REVERSAL_WHERE,
+        "user_list_transactions": 'UPDATE "LiteLLM_UserTable"'
+        + _SPEND_REVERSAL
+        + "user_id = $1 AND rollover_max_budget IS NULL AND rollover_credit IS NULL"
+        + _REVERSAL_WHERE,
+        "team_list_transactions": 'UPDATE "LiteLLM_TeamTable"' + _SPEND_REVERSAL + "team_id = $1" + _REVERSAL_WHERE,
+    }
+)
 PERIOD_ENTITY_BY_TYPE: Final = MappingProxyType({entity.entity_type: entity for entity in PERIOD_ENTITIES})
 PERIOD_ENTITY_BY_TABLE: Final = MappingProxyType({entity.table: entity for entity in PERIOD_ENTITIES})
 AUTH_PERIOD_KEYS: Final = tuple(
@@ -299,11 +304,10 @@ def queue_period_reversals(
     current: Final = canonical_period_end(now)
     if rollover_enabled or current is None or not charges:
         return
-    sql: Final = PERIOD_ENTITY_BY_FIELD[field].reversal_sql
     for charge in consistent_charges(charges, field, totals):
         if charge["budget_period_end"] < current:
             batcher.execute_raw(
-                sql,
+                _REVERSAL_SQL[field],
                 charge["entity_id"],
                 repr(charge["spend"]),
                 charge["budget_period_end"],
