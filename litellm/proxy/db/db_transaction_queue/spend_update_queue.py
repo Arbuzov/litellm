@@ -168,7 +168,7 @@ class SpendUpdateQueue(BaseUpdateQueue):
     ) -> DBSpendUpdateTransactions:
         """Aggregate updates by entity type."""
         # Initialize all transaction lists as empty dicts
-        db_spend_update_transactions: Final = DBSpendUpdateTransactions(
+        fixed_transactions: Final = DBSpendUpdateTransactions(
             user_list_transactions={},
             end_user_list_transactions={},
             key_list_transactions={},
@@ -183,27 +183,28 @@ class SpendUpdateQueue(BaseUpdateQueue):
             customer_org_list_transactions={},
             customer_team_list_transactions={},
             customer_member_list_transactions={},
-            **(
-                {
-                    "app_list_transactions": dict[str, float](),
-                    "app_group_list_transactions": dict[str, float](),
-                    "app_group_customer_org_list_transactions": dict[str, float](),
-                    "app_customer_org_list_transactions": dict[str, float](),
-                    "app_customer_member_list_transactions": dict[str, float](),
-                }
-                if any(
-                    update.get("entity_type")
-                    in (
-                        Litellm_EntityType.APP,
-                        Litellm_EntityType.APP_GROUP,
-                        Litellm_EntityType.APP_GROUP_CUSTOMER_ORG,
-                        Litellm_EntityType.APP_CUSTOMER_ORG,
-                        Litellm_EntityType.APP_CUSTOMER_MEMBER,
-                    )
-                    for update in updates
+        )
+        db_spend_update_transactions: Final[DBSpendUpdateTransactions] = (
+            {
+                **fixed_transactions,
+                "app_list_transactions": dict[str, float](),
+                "app_group_list_transactions": dict[str, float](),
+                "app_group_customer_org_list_transactions": dict[str, float](),
+                "app_customer_org_list_transactions": dict[str, float](),
+                "app_customer_member_list_transactions": dict[str, float](),
+            }
+            if any(
+                update.get("entity_type")
+                in (
+                    Litellm_EntityType.APP,
+                    Litellm_EntityType.APP_GROUP,
+                    Litellm_EntityType.APP_GROUP_CUSTOMER_ORG,
+                    Litellm_EntityType.APP_CUSTOMER_ORG,
+                    Litellm_EntityType.APP_CUSTOMER_MEMBER,
                 )
-                else {}
-            ),
+                for update in updates
+            )
+            else fixed_transactions
         )
 
         # Map entity types to their corresponding transaction dictionary keys

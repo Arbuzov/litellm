@@ -1140,7 +1140,7 @@ class RedisUpdateBuffer:
         """
         Combines the list of transactions into a single DBSpendUpdateTransactions object
         """
-        combined: Final = DBSpendUpdateTransactions(
+        merged: Final = DBSpendUpdateTransactions(
             user_list_transactions=_merged_entity_transactions(list_of_transactions, "user_list_transactions"),
             end_user_list_transactions=_merged_entity_transactions(list_of_transactions, "end_user_list_transactions"),
             key_list_transactions=_merged_entity_transactions(list_of_transactions, "key_list_transactions"),
@@ -1167,25 +1167,26 @@ class RedisUpdateBuffer:
             customer_member_list_transactions=_merged_entity_transactions(
                 list_of_transactions, "customer_member_list_transactions"
             ),
-            **(
-                {
-                    "app_list_transactions": _merged_entity_transactions(list_of_transactions, "app_list_transactions"),
-                    "app_group_list_transactions": _merged_entity_transactions(
-                        list_of_transactions, "app_group_list_transactions"
-                    ),
-                    "app_group_customer_org_list_transactions": _merged_entity_transactions(
-                        list_of_transactions, "app_group_customer_org_list_transactions"
-                    ),
-                    "app_customer_org_list_transactions": _merged_entity_transactions(
-                        list_of_transactions, "app_customer_org_list_transactions"
-                    ),
-                    "app_customer_member_list_transactions": _merged_entity_transactions(
-                        list_of_transactions, "app_customer_member_list_transactions"
-                    ),
-                }
-                if any("app_list_transactions" in row for row in list_of_transactions)
-                else {}
-            ),
+        )
+        combined: Final[DBSpendUpdateTransactions] = (
+            {
+                **merged,
+                "app_list_transactions": _merged_entity_transactions(list_of_transactions, "app_list_transactions"),
+                "app_group_list_transactions": _merged_entity_transactions(
+                    list_of_transactions, "app_group_list_transactions"
+                ),
+                "app_group_customer_org_list_transactions": _merged_entity_transactions(
+                    list_of_transactions, "app_group_customer_org_list_transactions"
+                ),
+                "app_customer_org_list_transactions": _merged_entity_transactions(
+                    list_of_transactions, "app_customer_org_list_transactions"
+                ),
+                "app_customer_member_list_transactions": _merged_entity_transactions(
+                    list_of_transactions, "app_customer_member_list_transactions"
+                ),
+            }
+            if any("app_list_transactions" in row for row in list_of_transactions)
+            else merged
         )
         return with_charges(
             combined, summed_charges(chain.from_iterable(charges_in(row) for row in list_of_transactions))
