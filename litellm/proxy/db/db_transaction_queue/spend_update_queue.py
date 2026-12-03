@@ -1,4 +1,5 @@
 import asyncio
+from collections.abc import Sequence
 from math import inf
 from typing import Final
 
@@ -29,7 +30,9 @@ def _budget_period_charge(update: SpendUpdateQueueItem) -> BudgetPeriodCharge | 
     period: Final = budget_period(update.get("budget_period_end"), update.get("budget_duration"))
     entity_id: Final = update.get("entity_id")
     spend: Final = update.get("response_cost")
-    if entity is None or period is None or not entity_id or spend is None or not 0 < spend < inf:
+    if entity is None or period is None or not entity_id:
+        return None
+    if spend is None or not 0 < spend < inf:
         return None
     return BudgetPeriodCharge(
         field=entity.field,
@@ -40,7 +43,7 @@ def _budget_period_charge(update: SpendUpdateQueueItem) -> BudgetPeriodCharge | 
     )
 
 
-def _budget_period_charges(updates: list[SpendUpdateQueueItem]) -> tuple[BudgetPeriodCharge, ...]:
+def _budget_period_charges(updates: Sequence[SpendUpdateQueueItem]) -> tuple[BudgetPeriodCharge, ...]:
     return summed_charges(charge for update in updates if (charge := _budget_period_charge(update)) is not None)
 
 

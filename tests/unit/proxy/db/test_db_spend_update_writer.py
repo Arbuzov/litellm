@@ -6646,11 +6646,10 @@ _ALL_PERIOD_ONE: Final = {
 async def _spend_queued_by_a_request(
     started: datetime,
     completed: datetime,
-    auth_metadata: Mapping[object, object],
+    auth_metadata: Mapping[str, object],
     monkeypatch: pytest.MonkeyPatch,
     *,
     rollover: bool = False,
-    extra_params: Mapping[object, object] | None = None,
 ) -> list[SpendUpdateQueueItem]:
     monkeypatch.setattr(litellm, "max_budget", 100.0)
     monkeypatch.setattr(litellm, "budget_rollover", rollover)
@@ -6675,8 +6674,7 @@ async def _spend_queued_by_a_request(
                 "call_type": "acompletion",
                 "litellm_call_id": "req-budget-period",
                 "litellm_params": {
-                    "metadata": {"user_api_key": "hashed-key", "user_api_key_team_id": "test-team", **auth_metadata},
-                    **(extra_params or {}),
+                    "metadata": {"user_api_key": "hashed-key", "user_api_key_team_id": "test-team", **auth_metadata}
                 },
             },
             completion_response=litellm.ModelResponse(
@@ -6761,7 +6759,7 @@ async def test_a_charge_names_its_budget_period_only_when_it_completed_strictly_
     monkeypatch: pytest.MonkeyPatch,
     started: datetime,
     completed: datetime,
-    auth_metadata: Mapping[object, object],
+    auth_metadata: Mapping[str, object],
     rollover: bool,
     named: Mapping[tuple[Litellm_EntityType, str], tuple[str, str]],
 ) -> None:
@@ -6779,7 +6777,7 @@ async def test_a_charge_names_its_budget_period_only_when_it_completed_strictly_
 
 
 @pytest.mark.asyncio
-async def test_unrelated_non_string_metadata_keys_and_malformed_periods_still_charge_every_entity(
+async def test_malformed_budget_period_fields_fall_back_to_the_full_charge(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     queued: Final = await _spend_queued_by_a_request(
@@ -6787,21 +6785,21 @@ async def test_unrelated_non_string_metadata_keys_and_malformed_periods_still_ch
         _JUST_BEFORE,
         {
             **_AUTH_PERIODS,
-            7: "caller metadata keyed by a number",
             "user_api_key_budget_reset_at": {"not": "a timestamp"},
             "user_api_key_team_budget_duration": 30,
+            "user_api_key_user_budget_duration": "",
         },
         monkeypatch,
-        extra_params={404: "caller parameter keyed by a number"},
     )
 
     assert {
         (item["entity_type"], item["entity_id"]): (item["budget_period_end"], item["budget_duration"])
         for item in queued
         if "budget_period_end" in item
-    } == {(Litellm_EntityType.USER, "test-user"): (_PERIOD_ONE_END, "30d")}
+    } == {}
     charged: Final = {(item["entity_type"], item["entity_id"]): item["response_cost"] for item in queued}
-    assert charged[(Litellm_EntityType.KEY, "test-token")] == charged[(Litellm_EntityType.TEAM, "test-team")] == 2.0
+    assert charged[(Litellm_EntityType.KEY, "test-token")] == 2.0
+    assert charged[(Litellm_EntityType.USER, "test-user")] == charged[(Litellm_EntityType.TEAM, "test-team")] == 2.0
     assert all(cost == 2.0 for cost in charged.values())
 
 

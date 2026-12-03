@@ -10,6 +10,7 @@ from litellm.proxy.db.budget_period_charges import (
     PERIOD_DURATION_VALUE,
     PERIOD_END_VALUE,
     PERIOD_ENTITY_BY_TABLE,
+    budget_period,
     with_charges,
 )
 from litellm.repositories.accounting_delivery_repository import DeliveryProjection
@@ -106,16 +107,15 @@ def _entity_totals(contributions: tuple[Contribution, ...], table: str) -> tuple
 def _period_charge(item: Contribution) -> BudgetPeriodCharge | None:
     entity: Final = PERIOD_ENTITY_BY_TABLE.get(item.table)
     values: Final = dict(item.values)
-    period_end: Final = values.get(PERIOD_END_VALUE)
-    duration: Final = values.get(PERIOD_DURATION_VALUE)
+    period: Final = budget_period(values.get(PERIOD_END_VALUE), values.get(PERIOD_DURATION_VALUE))
     spend: Final = float(dict(item.increments).get("spend", 0))
-    if entity is None or not period_end or not duration or not spend > 0:
+    if entity is None or period is None or not spend > 0:
         return None
     return BudgetPeriodCharge(
         field=entity.field,
         entity_id=_entity_key(item),
-        budget_period_end=period_end,
-        budget_duration=duration,
+        budget_period_end=period.end,
+        budget_duration=period.duration,
         spend=spend,
     )
 
