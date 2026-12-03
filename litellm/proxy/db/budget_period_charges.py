@@ -198,7 +198,7 @@ def charges_in(transactions: Mapping[str, object]) -> tuple[BudgetPeriodCharge, 
     return tuple(charge for charge in parsed if _valid(charge))
 
 
-def _identity(charge: BudgetPeriodCharge) -> tuple[str, str, str, str]:
+def _identity(charge: BudgetPeriodCharge) -> tuple[BudgetPeriodField, str, str, str]:
     return charge["field"], charge["entity_id"], charge["budget_period_end"], charge["budget_duration"]
 
 

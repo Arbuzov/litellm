@@ -5,6 +5,7 @@ import itertools
 import json
 import logging
 import re
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, contextmanager
 from datetime import datetime, timedelta, timezone
@@ -30,6 +31,7 @@ from litellm.litellm_core_utils.tool_fields import truncate_tool_name
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.proxy._types import DailyTagSpendTransaction, Litellm_EntityType, SpendUpdateQueueItem
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.proxy.db.budget_period_charges import completed_periods
 from litellm.proxy.db.db_spend_update_writer import (
     _SPEND_TABLE_COMMIT_ORDER,
     _TEAM_ADVISORY_LOCK_SQL,
@@ -6801,6 +6803,37 @@ async def test_malformed_budget_period_fields_fall_back_to_the_full_charge(
     assert charged[(Litellm_EntityType.KEY, "test-token")] == 2.0
     assert charged[(Litellm_EntityType.USER, "test-user")] == charged[(Litellm_EntityType.TEAM, "test-team")] == 2.0
     assert all(cost == 2.0 for cost in charged.values())
+
+
+def test_a_boundary_too_late_to_express_in_utc_names_no_period_for_that_entity() -> None:
+    periods: Final = completed_periods(
+        {**_AUTH_PERIODS, "user_api_key_budget_reset_at": "9999-12-31T23:59:59-01:00"},
+        _JUST_BEFORE,
+        rollover_enabled=False,
+    )
+
+    assert set(periods) == {"user", "team_id"}
+
+
+@pytest.fixture
+def host_timezone(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
+    monkeypatch.setenv("TZ", request.param)
+    time.tzset()
+    yield request.param
+    monkeypatch.undo()
+    time.tzset()
+
+
+@pytest.mark.parametrize(
+    "host_timezone, named",
+    [("UTC", {"api_key", "user", "team_id"}), ("<+14>-14", set())],
+    indirect=["host_timezone"],
+    ids=["readable in local time", "local reading falls before the first representable time"],
+)
+def test_a_naive_completion_without_a_local_time_reading_names_no_period(host_timezone: str, named: set[str]) -> None:
+    periods: Final = completed_periods(_AUTH_PERIODS, datetime.min + timedelta(hours=1), rollover_enabled=False)
+
+    assert set(periods) == named
 
 
 def _period_charge(field: str, entity_id: str, period_end: str, spend: float) -> dict[str, object]:
