@@ -72,6 +72,11 @@ PERIOD_ENTITIES: Final = (
 PERIOD_ENTITY_BY_FIELD: Final = MappingProxyType({entity.field: entity for entity in PERIOD_ENTITIES})
 PERIOD_ENTITY_BY_TYPE: Final = MappingProxyType({entity.entity_type: entity for entity in PERIOD_ENTITIES})
 PERIOD_ENTITY_BY_TABLE: Final = MappingProxyType({entity.table: entity for entity in PERIOD_ENTITIES})
+AUTH_PERIOD_KEYS: Final = tuple(
+    chain.from_iterable(
+        (f"{entity.auth_prefix}_budget_reset_at", f"{entity.auth_prefix}_budget_duration") for entity in PERIOD_ENTITIES
+    )
+)
 PERIOD_END_VALUE: Final = "budget_period_end"
 PERIOD_DURATION_VALUE: Final = "budget_duration"
 CHARGES_FIELD: Final = "budget_period_charges"

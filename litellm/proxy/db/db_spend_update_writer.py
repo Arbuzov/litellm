@@ -60,6 +60,7 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.common_utils.user_api_key_cache import AUTH_OBJECTS_TARGET
 from litellm.proxy.db.budget_period_charges import (
+    AUTH_PERIOD_KEYS,
     BudgetPeriod,
     charges_in,
     completed_periods,
@@ -880,18 +881,14 @@ def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def _metadata_bucket(litellm_params: Mapping[str, object], name: str) -> Mapping[str, object]:
-    bucket: Final = litellm_params.get(name)
-    return _SPEND_METADATA_ADAPTER.validate_python(bucket) if isinstance(bucket, Mapping) else MappingProxyType({})
-
-
-def _auth_metadata(kwargs: Mapping[str, object] | None) -> Mapping[str, object]:
-    params: Final = (kwargs or MappingProxyType({})).get("litellm_params")
-    if not isinstance(params, Mapping):
-        return MappingProxyType({})
-    litellm_params: Final = _SPEND_METADATA_ADAPTER.validate_python(params)
+def _auth_period_fields(kwargs: Mapping[str, object] | None) -> Mapping[str, object]:
+    """Only the named budget period fields, read without validating the rest of the caller's metadata."""
+    params: Final = as_str_mapping((kwargs or MappingProxyType({})).get("litellm_params")) or MappingProxyType({})
+    buckets: Final = tuple(
+        bucket for name in ("litellm_metadata", "metadata") if (bucket := as_str_mapping(params.get(name))) is not None
+    )
     return MappingProxyType(
-        {**_metadata_bucket(litellm_params, "metadata"), **_metadata_bucket(litellm_params, "litellm_metadata")}
+        {key: next((bucket[key] for bucket in buckets if key in bucket), None) for key in AUTH_PERIOD_KEYS}
     )
 
 
@@ -968,7 +965,7 @@ class DBSpendUpdateWriter:
         request_fields: Final = _SPEND_METADATA_ADAPTER.validate_python(kwargs or {})
         customer_hierarchy: Final = customer_hierarchy_ids_from_request(request_fields)
         budget_periods: Final = completed_periods(
-            _auth_metadata(kwargs), end_time, rollover_enabled=litellm.budget_rollover is True
+            _auth_period_fields(kwargs), end_time, rollover_enabled=litellm.budget_rollover is True
         )
         if kwargs is not None:
             kwargs[ACCOUNTING_LEDGER_KWARG] = use_ledger  # rebind-ok: spend counters leave ledger windows to the worker
