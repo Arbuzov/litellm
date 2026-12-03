@@ -372,17 +372,33 @@ async def test_charges_from_different_budget_periods_are_never_merged_and_the_to
 ) -> None:
     for update in (
         SpendUpdateQueueItem(
-            entity_type=Litellm_EntityType.KEY, entity_id="key", response_cost=2.0, budget_period_end=_PERIOD_ONE_END
+            entity_type=Litellm_EntityType.KEY,
+            entity_id="key",
+            response_cost=2.0,
+            budget_period_end=_PERIOD_ONE_END,
+            budget_duration="30d",
         ),
         SpendUpdateQueueItem(
-            entity_type=Litellm_EntityType.KEY, entity_id="key", response_cost=0.5, budget_period_end=_PERIOD_ONE_END
+            entity_type=Litellm_EntityType.KEY,
+            entity_id="key",
+            response_cost=0.5,
+            budget_period_end=_PERIOD_ONE_END,
+            budget_duration="30d",
         ),
         SpendUpdateQueueItem(
-            entity_type=Litellm_EntityType.KEY, entity_id="key", response_cost=3.0, budget_period_end=_PERIOD_TWO_END
+            entity_type=Litellm_EntityType.KEY,
+            entity_id="key",
+            response_cost=3.0,
+            budget_period_end=_PERIOD_TWO_END,
+            budget_duration="30d",
         ),
         SpendUpdateQueueItem(entity_type=Litellm_EntityType.KEY, entity_id="key", response_cost=5.0),
         SpendUpdateQueueItem(
-            entity_type=Litellm_EntityType.TEAM, entity_id="team", response_cost=1.0, budget_period_end=_PERIOD_ONE_END
+            entity_type=Litellm_EntityType.TEAM,
+            entity_id="team",
+            response_cost=1.0,
+            budget_period_end=_PERIOD_ONE_END,
+            budget_duration="30d",
         ),
     ):
         await spend_queue.update_queue.put(update)
@@ -408,19 +424,31 @@ async def test_charges_from_different_budget_periods_are_never_merged_and_the_to
     [
         SpendUpdateQueueItem(entity_type=Litellm_EntityType.KEY, entity_id="key", response_cost=2.0),
         SpendUpdateQueueItem(
-            entity_type=Litellm_EntityType.KEY, entity_id="key", response_cost=2.0, budget_period_end="not a time"
+            entity_type=Litellm_EntityType.KEY,
+            entity_id="key",
+            response_cost=2.0,
+            budget_period_end="not a time",
+            budget_duration="30d",
         ),
         SpendUpdateQueueItem(
             entity_type=Litellm_EntityType.ORGANIZATION,
             entity_id="key",
             response_cost=2.0,
             budget_period_end=_PERIOD_ONE_END,
+            budget_duration="30d",
         ),
         SpendUpdateQueueItem(
-            entity_type=Litellm_EntityType.KEY, entity_id="key", response_cost=0.0, budget_period_end=_PERIOD_ONE_END
+            entity_type=Litellm_EntityType.KEY,
+            entity_id="key",
+            response_cost=0.0,
+            budget_period_end=_PERIOD_ONE_END,
+            budget_duration="30d",
+        ),
+        SpendUpdateQueueItem(
+            entity_type=Litellm_EntityType.KEY, entity_id="key", response_cost=2.0, budget_period_end=_PERIOD_ONE_END
         ),
     ],
-    ids=["no-period", "malformed-period", "entity-without-a-resettable-period", "zero-cost"],
+    ids=["no-period", "malformed-period", "entity-without-a-resettable-period", "zero-cost", "no-budget-duration"],
 )
 async def test_a_charge_without_a_usable_budget_period_keeps_the_legacy_payload_shape(
     spend_queue: SpendUpdateQueue, update: SpendUpdateQueueItem

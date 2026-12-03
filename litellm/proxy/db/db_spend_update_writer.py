@@ -60,10 +60,12 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.common_utils.user_api_key_cache import AUTH_OBJECTS_TARGET
 from litellm.proxy.db.budget_period_charges import (
+    BudgetPeriod,
     charges_in,
+    completed_periods,
+    ledger_duration_key,
     ledger_period_key,
     queue_period_reversals,
-    recorded_period_ends,
     spend_update_item,
     with_charges,
 )
@@ -965,7 +967,9 @@ class DBSpendUpdateWriter:
         use_ledger: Final = spend_logs_ledger_enabled(proxy_settings)
         request_fields: Final = _SPEND_METADATA_ADAPTER.validate_python(kwargs or {})
         customer_hierarchy: Final = customer_hierarchy_ids_from_request(request_fields)
-        budget_period_ends: Final = recorded_period_ends(_auth_metadata(kwargs), self.wall_clock())
+        budget_periods: Final = completed_periods(
+            _auth_metadata(kwargs), end_time, rollover_enabled=litellm.budget_rollover is True
+        )
         if kwargs is not None:
             kwargs[ACCOUNTING_LEDGER_KWARG] = use_ledger  # rebind-ok: spend counters leave ledger windows to the worker
         try:
@@ -1030,7 +1034,11 @@ class DBSpendUpdateWriter:
                             **(customer_hierarchy.entities() if customer_hierarchy is not None else {}),
                             "agent_id": payload["agent_id"],
                             "proxy_budget_name": litellm_proxy_budget_name if litellm.max_budget > 0 else None,
-                            **{ledger_period_key(entity): end for entity, end in budget_period_ends.items()},
+                            **{ledger_period_key(entity): period.end for entity, period in budget_periods.items()},
+                            **{
+                                ledger_duration_key(entity): period.duration
+                                for entity, period in budget_periods.items()
+                            },
                         },
                         model_access_groups=debitable_model_access_groups(
                             get_request_model_access_groups(request_fields), payload["model_id"], llm_router
@@ -1103,7 +1111,7 @@ class DBSpendUpdateWriter:
                         payload=payload,
                         request_model_access_groups=get_request_model_access_groups(request_fields),
                         customer_hierarchy=customer_hierarchy,
-                        budget_period_ends=budget_period_ends,
+                        budget_periods=budget_periods,
                     ),
                     task_name="spend rollups",
                 )
@@ -1612,7 +1620,7 @@ class DBSpendUpdateWriter:
         request_model_access_groups: Sequence[str] = (),
         project_id: str | None = None,
         customer_hierarchy: CustomerHierarchyIds | None = None,
-        budget_period_ends: Mapping[str, str] = MappingProxyType({}),
+        budget_periods: Mapping[str, BudgetPeriod] = MappingProxyType({}),
     ):
         """
         Runs every spend-update helper for one request. Each helper goes through
@@ -1629,7 +1637,7 @@ class DBSpendUpdateWriter:
                 prisma_client=prisma_client,
                 litellm_proxy_budget_name=litellm_proxy_budget_name,
                 end_user_id=end_user_id,
-                budget_period_end=budget_period_ends.get("user"),
+                budget_period=budget_periods.get("user"),
             ),
             payload=payload_copy,
         )
@@ -1639,7 +1647,7 @@ class DBSpendUpdateWriter:
                 response_cost=response_cost,
                 hashed_token=hashed_token,
                 prisma_client=prisma_client,
-                budget_period_end=budget_period_ends.get("api_key"),
+                budget_period=budget_periods.get("api_key"),
             ),
             payload=payload_copy,
         )
@@ -1650,7 +1658,7 @@ class DBSpendUpdateWriter:
                 team_id=team_id,
                 user_id=user_id,
                 prisma_client=prisma_client,
-                budget_period_end=budget_period_ends.get("team_id"),
+                budget_period=budget_periods.get("team_id"),
             ),
             payload=payload_copy,
         )
@@ -1752,14 +1760,14 @@ class DBSpendUpdateWriter:
         response_cost: float | None,
         hashed_token: str | None,
         prisma_client: PrismaClient | None,
-        budget_period_end: str | None = None,
+        budget_period: BudgetPeriod | None = None,
     ):
         try:
             if hashed_token is None or prisma_client is None:
                 return
 
             await self.spend_update_queue.add_update(
-                update=spend_update_item(Litellm_EntityType.KEY, hashed_token, response_cost, budget_period_end)
+                update=spend_update_item(Litellm_EntityType.KEY, hashed_token, response_cost, budget_period)
             )
         except Exception as e:
             spend_log_error("Update Key DB Call failed to execute - %s", str(e), exc=e)
@@ -1772,7 +1780,7 @@ class DBSpendUpdateWriter:
         prisma_client: PrismaClient | None,
         litellm_proxy_budget_name: str | None,
         end_user_id: str | None = None,
-        budget_period_end: str | None = None,
+        budget_period: BudgetPeriod | None = None,
     ):
         """
         - Update that user's row
@@ -1782,7 +1790,7 @@ class DBSpendUpdateWriter:
             if prisma_client is not None:  # update
                 if user_id is not None:
                     await self.spend_update_queue.add_update(
-                        update=spend_update_item(Litellm_EntityType.USER, user_id, response_cost, budget_period_end)
+                        update=spend_update_item(Litellm_EntityType.USER, user_id, response_cost, budget_period)
                     )
                 if litellm.max_budget > 0 and litellm_proxy_budget_name is not None:
                     await self.spend_update_queue.add_update(
@@ -1818,7 +1826,7 @@ class DBSpendUpdateWriter:
         team_id: str | None,
         user_id: str | None,
         prisma_client: PrismaClient | None,
-        budget_period_end: str | None = None,
+        budget_period: BudgetPeriod | None = None,
     ):
         try:
             if team_id is None or prisma_client is None:
@@ -1828,7 +1836,7 @@ class DBSpendUpdateWriter:
                 return
 
             await self.spend_update_queue.add_update(
-                update=spend_update_item(Litellm_EntityType.TEAM, team_id, response_cost, budget_period_end)
+                update=spend_update_item(Litellm_EntityType.TEAM, team_id, response_cost, budget_period)
             )
 
             try:

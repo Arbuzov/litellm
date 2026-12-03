@@ -1,16 +1,17 @@
-"""Keeps a key, user, or team charge recorded inside a budget period out of the period after it.
+"""Keeps a key, user, or team charge that completed inside a budget period out of the period after it.
 
-A charge names the period it was recorded in only when the proxy recorded it strictly before the boundary auth saw
-for that entity, so a stale cached boundary or a charge recorded after the boundary never names an old period. The
-commit still increments the full amount, then takes the named part back in the same transaction only when the row
-has since moved past that boundary, the boundary is already in the past, and no rollover would have carried that spend.
+A charge names its period only when the request completed before the boundary auth saw for that entity, auth also
+saw the entity's budget duration, and global rollover was off. The commit still increments the full amount, then
+takes the named part back in the same transaction only when the row kept that duration, its boundary moved past the
+named one, that boundary is already in the past, and no rollover would have carried the spend. Only the reset job
+moves a key, user, or team boundary without changing its duration, so an admin schedule edit never qualifies.
 """
 
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from itertools import chain, groupby
-from math import fsum, isfinite
+from math import isfinite
 from types import MappingProxyType
 from typing import Final, Protocol
 
@@ -25,7 +26,7 @@ from litellm.proxy._types import (
     SpendUpdateQueueItem,
 )
 
-_REVERSAL_WHERE: Final = " AND budget_reset_at > $3::timestamp"
+_REVERSAL_WHERE: Final = " AND budget_duration = $4 AND budget_reset_at > $3::timestamp(3)"
 _SPEND_REVERSAL: Final = " SET spend = spend - $2::text::double precision WHERE "
 
 
@@ -35,7 +36,7 @@ class PeriodEntity:
     table: str
     entity_type: Litellm_EntityType
     ledger_entity: str
-    auth_boundary_key: str
+    auth_prefix: str
     reversal_sql: LiteralString
 
 
@@ -45,7 +46,7 @@ PERIOD_ENTITIES: Final = (
         "LiteLLM_VerificationToken",
         Litellm_EntityType.KEY,
         "api_key",
-        "user_api_key_budget_reset_at",
+        "user_api_key",
         'UPDATE "LiteLLM_VerificationToken"' + _SPEND_REVERSAL + "token = $1" + _REVERSAL_WHERE,
     ),
     PeriodEntity(
@@ -53,10 +54,10 @@ PERIOD_ENTITIES: Final = (
         "LiteLLM_UserTable",
         Litellm_EntityType.USER,
         "user",
-        "user_api_key_user_budget_reset_at",
+        "user_api_key_user",
         'UPDATE "LiteLLM_UserTable"'
         + _SPEND_REVERSAL
-        + "user_id = $1 AND rollover_max_budget IS NULL"
+        + "user_id = $1 AND rollover_max_budget IS NULL AND rollover_credit IS NULL"
         + _REVERSAL_WHERE,
     ),
     PeriodEntity(
@@ -64,7 +65,7 @@ PERIOD_ENTITIES: Final = (
         "LiteLLM_TeamTable",
         Litellm_EntityType.TEAM,
         "team_id",
-        "user_api_key_team_budget_reset_at",
+        "user_api_key_team",
         'UPDATE "LiteLLM_TeamTable"' + _SPEND_REVERSAL + "team_id = $1" + _REVERSAL_WHERE,
     ),
 )
@@ -72,6 +73,7 @@ PERIOD_ENTITY_BY_FIELD: Final = MappingProxyType({entity.field: entity for entit
 PERIOD_ENTITY_BY_TYPE: Final = MappingProxyType({entity.entity_type: entity for entity in PERIOD_ENTITIES})
 PERIOD_ENTITY_BY_TABLE: Final = MappingProxyType({entity.table: entity for entity in PERIOD_ENTITIES})
 PERIOD_END_VALUE: Final = "budget_period_end"
+PERIOD_DURATION_VALUE: Final = "budget_duration"
 CHARGES_FIELD: Final = "budget_period_charges"
 
 _CHARGES: Final = TypeAdapter(tuple[BudgetPeriodCharge, ...])
@@ -79,8 +81,18 @@ _TIMESTAMP: Final = TypeAdapter(datetime)
 _RELATIVE_TOLERANCE: Final = 1e-9
 
 
+@dataclass(frozen=True, slots=True)
+class BudgetPeriod:
+    end: str
+    duration: str
+
+
 def ledger_period_key(ledger_entity: str) -> str:
     return f"{ledger_entity}_budget_period_end"
+
+
+def ledger_duration_key(ledger_entity: str) -> str:
+    return f"{ledger_entity}_budget_duration"
 
 
 def _parsed(value: object) -> datetime | None:
@@ -104,25 +116,57 @@ def _utc_naive(value: object) -> datetime | None:
         return None
 
 
+def _latest_utc_naive(value: datetime) -> datetime | None:
+    """Logging stamps naive local times while other callers pass naive UTC, so a naive time takes the later
+    reading. The ambiguity can then only leave a charge where it is, never move it into a closed period."""
+    if value.tzinfo is not None:
+        return _utc_naive(value)
+    try:
+        return max(value, value.astimezone(timezone.utc).replace(tzinfo=None))
+    except (OverflowError, ValueError, OSError):
+        return None
+
+
 def canonical_period_end(value: object) -> str | None:
-    """The naive-UTC microsecond form the reset SQL binds, or None for anything that is not a timestamp."""
+    """The naive-UTC microsecond form, or None for anything that is not a timestamp."""
     parsed: Final = _utc_naive(value)
     return None if parsed is None else parsed.isoformat(timespec="microseconds")
 
 
-def recorded_period_ends(boundaries: Mapping[str, object], recorded_at: datetime) -> Mapping[str, str]:
-    """Each entity's period end, keyed by ledger entity, kept only when `recorded_at` is strictly before it."""
-    recorded: Final = _utc_naive(recorded_at)
-    if recorded is None:
+def budget_period(end: object, duration: object) -> BudgetPeriod | None:
+    period_end: Final = canonical_period_end(end)
+    if period_end is None or not isinstance(duration, str) or not duration:
+        return None
+    return BudgetPeriod(period_end, duration)
+
+
+def completed_periods(
+    auth_metadata: Mapping[str, object], completed_at: object, *, rollover_enabled: bool
+) -> Mapping[str, BudgetPeriod]:
+    """Each entity's period, keyed by ledger entity, when the request completed before its boundary.
+
+    The boundary is floored to the millisecond the database keeps, so a completion the stored boundary already
+    passed is never named, whichever way the database rounded it.
+    """
+    completed: Final = _latest_utc_naive(completed_at) if isinstance(completed_at, datetime) else None
+    if rollover_enabled or completed is None:
         return MappingProxyType({})
-    ends: Final = tuple(
-        (entity.ledger_entity, _utc_naive(boundaries.get(entity.auth_boundary_key))) for entity in PERIOD_ENTITIES
+    periods: Final = tuple(
+        (
+            entity.ledger_entity,
+            _utc_naive(auth_metadata.get(f"{entity.auth_prefix}_budget_reset_at")),
+            auth_metadata.get(f"{entity.auth_prefix}_budget_duration"),
+        )
+        for entity in PERIOD_ENTITIES
     )
     return MappingProxyType(
         {
-            ledger_entity: end.isoformat(timespec="microseconds")
-            for ledger_entity, end in ends
-            if end is not None and recorded < end
+            ledger_entity: BudgetPeriod(end.isoformat(timespec="microseconds"), duration)
+            for ledger_entity, end, duration in periods
+            if end is not None
+            and isinstance(duration, str)
+            and duration
+            and completed < end.replace(microsecond=end.microsecond // 1000 * 1000)
         }
     )
 
@@ -130,6 +174,7 @@ def recorded_period_ends(boundaries: Mapping[str, object], recorded_at: datetime
 def _valid(charge: BudgetPeriodCharge) -> bool:
     return (
         bool(charge["entity_id"])
+        and bool(charge["budget_duration"])
         and isfinite(charge["spend"])
         and charge["spend"] > 0
         and canonical_period_end(charge["budget_period_end"]) == charge["budget_period_end"]
@@ -148,16 +193,20 @@ def charges_in(transactions: Mapping[str, object]) -> tuple[BudgetPeriodCharge, 
     return tuple(charge for charge in parsed if _valid(charge))
 
 
-def _identity(charge: BudgetPeriodCharge) -> tuple[str, str, str]:
-    return charge["field"], charge["entity_id"], charge["budget_period_end"]
+def _identity(charge: BudgetPeriodCharge) -> tuple[str, str, str, str]:
+    return charge["field"], charge["entity_id"], charge["budget_period_end"], charge["budget_duration"]
 
 
 def summed_charges(charges: Iterable[BudgetPeriodCharge]) -> tuple[BudgetPeriodCharge, ...]:
     return tuple(
         BudgetPeriodCharge(
-            field=field, entity_id=entity_id, budget_period_end=period_end, spend=fsum(c["spend"] for c in group)
+            field=field,
+            entity_id=entity_id,
+            budget_period_end=period_end,
+            budget_duration=duration,
+            spend=sum(charge["spend"] for charge in group),
         )
-        for (field, entity_id, period_end), group in groupby(sorted(charges, key=_identity), key=_identity)
+        for (field, entity_id, period_end, duration), group in groupby(sorted(charges, key=_identity), key=_identity)
     )
 
 
@@ -186,7 +235,7 @@ def _within(total: float, part: float) -> bool:
 
 
 def _kept_charges(named: tuple[BudgetPeriodCharge, ...], total: float) -> tuple[BudgetPeriodCharge, ...]:
-    return named if _within(total, fsum(charge["spend"] for charge in named)) else ()
+    return named if _within(total, sum(charge["spend"] for charge in named)) else ()
 
 
 def consistent_charges(
@@ -201,23 +250,30 @@ def consistent_charges(
     )
 
 
-def requeue_parts(named: tuple[BudgetPeriodCharge, ...], total: float) -> tuple[tuple[float, str | None], ...]:
-    """Splits one entity's buffered total back into per-period amounts plus whatever named no period."""
-    named_spend: Final = fsum(charge["spend"] for charge in named)
+def requeue_parts(named: tuple[BudgetPeriodCharge, ...], total: float) -> tuple[tuple[float, BudgetPeriod | None], ...]:
+    """Splits one entity's buffered total back into per-period amounts plus every remaining amount, however small,
+    so the requeued parts always add back up to the total."""
+    named_spend: Final = sum(charge["spend"] for charge in named)
     if not named or not _within(total, named_spend):
         return ((total, None),)
     remainder: Final = total - named_spend
-    rest: Final = () if abs(remainder) <= _RELATIVE_TOLERANCE * max(1.0, abs(total)) else ((remainder, None),)
-    return (*((charge["spend"], charge["budget_period_end"]) for charge in named), *rest)
+    return (
+        *((charge["spend"], BudgetPeriod(charge["budget_period_end"], charge["budget_duration"])) for charge in named),
+        *(((remainder, None),) if remainder != 0 else ()),
+    )
 
 
 def spend_update_item(
-    entity_type: Litellm_EntityType, entity_id: str, cost: float | None, period_end: str | None
+    entity_type: Litellm_EntityType, entity_id: str, cost: float | None, period: BudgetPeriod | None
 ) -> SpendUpdateQueueItem:
-    if period_end is None:
+    if period is None:
         return SpendUpdateQueueItem(entity_type=entity_type, entity_id=entity_id, response_cost=cost)
     return SpendUpdateQueueItem(
-        entity_type=entity_type, entity_id=entity_id, response_cost=cost, budget_period_end=period_end
+        entity_type=entity_type,
+        entity_id=entity_id,
+        response_cost=cost,
+        budget_period_end=period.end,
+        budget_duration=period.duration,
     )
 
 
@@ -241,4 +297,10 @@ def queue_period_reversals(
     sql: Final = PERIOD_ENTITY_BY_FIELD[field].reversal_sql
     for charge in consistent_charges(charges, field, totals):
         if charge["budget_period_end"] < current:
-            batcher.execute_raw(sql, charge["entity_id"], repr(charge["spend"]), charge["budget_period_end"])
+            batcher.execute_raw(
+                sql,
+                charge["entity_id"],
+                repr(charge["spend"]),
+                charge["budget_period_end"],
+                charge["budget_duration"],
+            )

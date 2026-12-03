@@ -8,7 +8,7 @@ from pydantic import TypeAdapter
 
 from litellm.accounting.delivery_projection import entity_transactions, project_deliveries
 from litellm.accounting.projection import Contribution
-from litellm.proxy.db.budget_period_charges import ledger_period_key
+from litellm.proxy.db.budget_period_charges import ledger_duration_key, ledger_period_key
 from litellm.proxy.spend_tracking.rust_spend_log_rows import LedgerRowInput, ledger_columns
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
 from litellm.repositories.accounting_delivery_repository import DeliveryProjection
@@ -249,7 +249,9 @@ _PERIOD_TWO_END: Final = "2026-12-01T00:00:00.000000"
 _DELIVERY_ROW: Final = TypeAdapter(dict[str, object])
 
 
-def _ledger_delivery(request_id: str, spend: float, period_ends: Mapping[str, str]) -> DeliveryProjection:
+def _ledger_delivery(
+    request_id: str, spend: float, period_ends: Mapping[str, str], durations: Mapping[str, str] | None = None
+) -> DeliveryProjection:
     payload: Final = get_logging_payload(
         kwargs={
             "model": "ledger-model",
@@ -276,6 +278,12 @@ def _ledger_delivery(request_id: str, spend: float, period_ends: Mapping[str, st
                 "organization_id": "org",
                 "proxy_budget_name": "proxy-budget",
                 **{ledger_period_key(entity): end for entity, end in period_ends.items()},
+                **{
+                    ledger_duration_key(entity): duration
+                    for entity, duration in (
+                        durations if durations is not None else dict.fromkeys(period_ends, "30d")
+                    ).items()
+                },
             },
             model_access_groups=(),
             windows=(),
@@ -294,22 +302,25 @@ def test_ledger_charges_keep_their_budget_period_through_the_rust_row_and_old_ro
                 _ledger_delivery("next-period", 3.0, {"api_key": _PERIOD_TWO_END, "team_id": _PERIOD_TWO_END}),
                 _ledger_delivery("older-worker", 4.0, {}),
                 _ledger_delivery("unparseable", 1.0, {"api_key": "soon"}),
+                _ledger_delivery("no-duration", 0.25, {"api_key": _PERIOD_ONE_END}, durations={}),
+                _ledger_delivery("other-schedule", 0.75, {"api_key": _PERIOD_ONE_END}, durations={"api_key": "7d"}),
             )
         )
     )
 
-    assert transactions["key_list_transactions"] == {"key": 10.5}
-    assert transactions["user_list_transactions"] == {"proxy-budget": 10.5, "user": 10.5}
-    assert transactions["team_list_transactions"] == {"team": 10.5}
-    assert transactions["org_list_transactions"] == {"org": 10.5}
+    assert transactions["key_list_transactions"] == {"key": 11.5}
+    assert transactions["user_list_transactions"] == {"proxy-budget": 11.5, "user": 11.5}
+    assert transactions["team_list_transactions"] == {"team": 11.5}
+    assert transactions["org_list_transactions"] == {"org": 11.5}
     assert sorted(
-        (charge["field"], charge["entity_id"], charge["budget_period_end"], charge["spend"])
+        (charge["field"], charge["entity_id"], charge["budget_period_end"], charge["budget_duration"], charge["spend"])
         for charge in transactions["budget_period_charges"]
     ) == [
-        ("key_list_transactions", "key", _PERIOD_ONE_END, 2.5),
-        ("key_list_transactions", "key", _PERIOD_TWO_END, 3.0),
-        ("team_list_transactions", "team", _PERIOD_TWO_END, 3.0),
-        ("user_list_transactions", "user", _PERIOD_ONE_END, 2.0),
+        ("key_list_transactions", "key", _PERIOD_ONE_END, "30d", 2.5),
+        ("key_list_transactions", "key", _PERIOD_ONE_END, "7d", 0.75),
+        ("key_list_transactions", "key", _PERIOD_TWO_END, "30d", 3.0),
+        ("team_list_transactions", "team", _PERIOD_TWO_END, "30d", 3.0),
+        ("user_list_transactions", "user", _PERIOD_ONE_END, "30d", 2.0),
     ]
 
 

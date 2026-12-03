@@ -5694,7 +5694,8 @@ BudgetPeriodField: TypeAlias = Literal["key_list_transactions", "user_list_trans
 
 
 class BudgetPeriodCharge(TypedDict):
-    """Part of a key, user, or team total recorded before that entity's budget period ended at `budget_period_end`.
+    """Part of a key, user, or team total that completed before the `budget_duration` period ending at
+    `budget_period_end`.
 
     The same amount stays in the matching `*_list_transactions` total, so a reader that ignores this field still
     charges it.
@@ -5703,6 +5704,7 @@ class BudgetPeriodCharge(TypedDict):
     field: ReadOnly[BudgetPeriodField]
     entity_id: ReadOnly[str]
     budget_period_end: ReadOnly[str]
+    budget_duration: ReadOnly[str]
     spend: ReadOnly[float]
 
 
@@ -5738,6 +5740,7 @@ class SpendUpdateQueueItem(TypedDict, total=False):
     entity_id: str
     response_cost: float | None
     budget_period_end: ReadOnly[str]
+    budget_duration: ReadOnly[str]
 
 
 class ToolDiscoveryQueueItem(TypedDict, total=False):

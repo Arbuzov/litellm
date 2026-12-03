@@ -15,7 +15,13 @@ from litellm.constants import (
 )
 from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import GuardrailCostByUnitEntry
 from litellm.proxy.common_utils.customer_usage import CUSTOMER_USAGE_METADATA_KEY, CustomerUsageAttribution
-from litellm.proxy.db.budget_period_charges import PERIOD_END_VALUE, canonical_period_end, ledger_period_key
+from litellm.proxy.db.budget_period_charges import (
+    PERIOD_DURATION_VALUE,
+    PERIOD_END_VALUE,
+    budget_period,
+    ledger_duration_key,
+    ledger_period_key,
+)
 from litellm.proxy.db.daily_spend_bulk_upsert import DAILY_SPEND_TABLES, daily_spend_entity_ids
 from litellm.proxy.db.model_insights_tasks import load_model_insight_tasks
 from litellm.proxy.db.model_usage_rollup import date_from_start_time, utc_date_from_start_time
@@ -96,8 +102,12 @@ def _customer_ids(metadata: Mapping[str, object]) -> Mapping[str, str | None]:
 
 
 def _period_values(entities: Mapping[str, object], ledger_entity: str | None) -> tuple[tuple[str, str | None], ...]:
-    end: Final = None if ledger_entity is None else canonical_period_end(entities.get(ledger_period_key(ledger_entity)))
-    return () if end is None else ((PERIOD_END_VALUE, end),)
+    if ledger_entity is None:
+        return ()
+    period: Final = budget_period(
+        entities.get(ledger_period_key(ledger_entity)), entities.get(ledger_duration_key(ledger_entity))
+    )
+    return () if period is None else ((PERIOD_END_VALUE, period.end), (PERIOD_DURATION_VALUE, period.duration))
 
 
 def _entity_contributions(row: Mapping[str, object], metadata: Mapping[str, object]) -> tuple[Contribution, ...]:

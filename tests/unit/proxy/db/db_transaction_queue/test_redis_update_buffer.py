@@ -1008,27 +1008,48 @@ _PERIOD_TWO_END: Final = "2026-12-01T00:00:00.000000"
 def _charge_rows(transactions: object) -> list[tuple[object, ...]]:
     assert isinstance(transactions, dict)
     return sorted(
-        (charge["field"], charge["entity_id"], charge["budget_period_end"], charge["spend"])
+        (charge["field"], charge["entity_id"], charge["budget_period_end"], charge["budget_duration"], charge["spend"])
         for charge in transactions.get("budget_period_charges", ())
     )
+
+
+def _tagged(entity_type: Litellm_EntityType, entity_id: str, cost: float, period_end: str) -> SpendUpdateQueueItem:
+    return SpendUpdateQueueItem(
+        entity_type=entity_type,
+        entity_id=entity_id,
+        response_cost=cost,
+        budget_period_end=period_end,
+        budget_duration="30d",
+    )
+
+
+def _key_charge(period_end: str, spend: float) -> dict[str, object]:
+    return {
+        "field": "key_list_transactions",
+        "entity_id": "key",
+        "budget_period_end": period_end,
+        "budget_duration": "30d",
+        "spend": spend,
+    }
 
 
 async def _queue_charging_two_periods_and_an_untagged_amount() -> SpendUpdateQueue:
     queue: Final = SpendUpdateQueue()
     for update in (
-        SpendUpdateQueueItem(
-            entity_type=Litellm_EntityType.KEY, entity_id="key", response_cost=2.0, budget_period_end=_PERIOD_ONE_END
-        ),
-        SpendUpdateQueueItem(
-            entity_type=Litellm_EntityType.KEY, entity_id="key", response_cost=3.0, budget_period_end=_PERIOD_TWO_END
-        ),
+        _tagged(Litellm_EntityType.KEY, "key", 2.0, _PERIOD_ONE_END),
+        _tagged(Litellm_EntityType.KEY, "key", 3.0, _PERIOD_TWO_END),
         SpendUpdateQueueItem(entity_type=Litellm_EntityType.KEY, entity_id="key", response_cost=5.0),
-        SpendUpdateQueueItem(
-            entity_type=Litellm_EntityType.USER, entity_id="user", response_cost=1.0, budget_period_end=_PERIOD_ONE_END
-        ),
+        _tagged(Litellm_EntityType.USER, "user", 1.0, _PERIOD_ONE_END),
     ):
         await queue.add_update(update)
     return queue
+
+
+_EXPECTED_CHARGES: Final = [
+    ("key_list_transactions", "key", _PERIOD_ONE_END, "30d", 2.0),
+    ("key_list_transactions", "key", _PERIOD_TWO_END, "30d", 3.0),
+    ("user_list_transactions", "user", _PERIOD_ONE_END, "30d", 1.0),
+]
 
 
 async def _store(buffer: RedisUpdateBuffer, spend_queue: SpendUpdateQueue) -> None:
@@ -1041,6 +1062,29 @@ async def _store(buffer: RedisUpdateBuffer, spend_queue: SpendUpdateQueue) -> No
         daily_agent_spend_update_queue=DailySpendUpdateQueue(),
         daily_customer_member_spend_update_queue=DailySpendUpdateQueue(),
     )
+
+
+async def _requeued(transactions: dict[str, object]) -> dict[str, object]:
+    spend_queue: Final = SpendUpdateQueue()
+    await RedisUpdateBuffer._restore_spend_updates_to_in_memory_queues(
+        db_spend_update_transactions=transactions,
+        daily_spend_update_transactions=None,
+        daily_team_spend_update_transactions=None,
+        daily_org_spend_update_transactions=None,
+        daily_end_user_spend_update_transactions=None,
+        daily_agent_spend_update_transactions=None,
+        daily_customer_member_spend_update_transactions=None,
+        window_spend_update_transactions=None,
+        spend_update_queue=spend_queue,
+        daily_spend_update_queue=DailySpendUpdateQueue(),
+        daily_team_spend_update_queue=DailySpendUpdateQueue(),
+        daily_org_spend_update_queue=DailySpendUpdateQueue(),
+        daily_end_user_spend_update_queue=DailySpendUpdateQueue(),
+        daily_agent_spend_update_queue=DailySpendUpdateQueue(),
+        daily_customer_member_spend_update_queue=DailySpendUpdateQueue(),
+        window_spend_update_queue=None,
+    )
+    return dict(await spend_queue.flush_and_get_aggregated_db_spend_update_transactions())
 
 
 @pytest.mark.asyncio
@@ -1059,14 +1103,7 @@ async def test_budget_periods_survive_the_redis_buffer_next_to_payloads_from_old
         values=[
             stored,
             json.dumps({"key_list_transactions": {"key": 4.0}}),
-            json.dumps(
-                {
-                    "key_list_transactions": {"key": 1.0},
-                    "budget_period_charges": [
-                        {"field": "key_list_transactions", "entity_id": "key", "budget_period_end": "x", "spend": 1.0}
-                    ],
-                }
-            ),
+            json.dumps({"key_list_transactions": {"key": 1.0}, "budget_period_charges": [_key_charge("x", 1.0)]}),
             json.dumps({"key_list_transactions": {"key": 0.5}, "budget_period_charges": "not a list"}),
         ],
     )
@@ -1076,11 +1113,7 @@ async def test_budget_periods_survive_the_redis_buffer_next_to_payloads_from_old
     assert drained is not None
     assert drained["key_list_transactions"] == {"key": 15.5}
     assert drained["user_list_transactions"] == {"user": 1.0}
-    assert _charge_rows(drained) == [
-        ("key_list_transactions", "key", _PERIOD_ONE_END, 2.0),
-        ("key_list_transactions", "key", _PERIOD_TWO_END, 3.0),
-        ("user_list_transactions", "user", _PERIOD_ONE_END, 1.0),
-    ]
+    assert _charge_rows(drained) == _EXPECTED_CHARGES
 
 
 @pytest.mark.asyncio
@@ -1095,46 +1128,27 @@ async def test_a_failed_redis_push_requeues_each_budget_period_separately(
     restored: Final = await spend_queue.flush_and_get_aggregated_db_spend_update_transactions()
     assert restored["key_list_transactions"] == {"key": 10.0}
     assert restored["user_list_transactions"] == {"user": 1.0}
-    assert _charge_rows(restored) == [
-        ("key_list_transactions", "key", _PERIOD_ONE_END, 2.0),
-        ("key_list_transactions", "key", _PERIOD_TWO_END, 3.0),
-        ("user_list_transactions", "user", _PERIOD_ONE_END, 1.0),
-    ]
+    assert _charge_rows(restored) == _EXPECTED_CHARGES
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("untagged", [5e-10, -5e-10, 2**-40], ids=["tiny-positive", "tiny-negative", "one-ulp-scale"])
+async def test_a_requeued_total_keeps_every_untagged_remainder_however_small(untagged: float) -> None:
+    total: Final = 2.0 + untagged
+
+    restored: Final = await _requeued(
+        {"key_list_transactions": {"key": total}, "budget_period_charges": (_key_charge(_PERIOD_ONE_END, 2.0),)}
+    )
+
+    assert restored["key_list_transactions"] == {"key": total}
+    assert _charge_rows(restored) == [("key_list_transactions", "key", _PERIOD_ONE_END, "30d", 2.0)]
 
 
 @pytest.mark.asyncio
 async def test_budget_periods_larger_than_their_buffered_total_are_requeued_as_a_plain_charge() -> None:
-    spend_queue: Final = SpendUpdateQueue()
-
-    await RedisUpdateBuffer._restore_spend_updates_to_in_memory_queues(
-        db_spend_update_transactions={
-            "key_list_transactions": {"key": 1.0},
-            "budget_period_charges": (
-                {
-                    "field": "key_list_transactions",
-                    "entity_id": "key",
-                    "budget_period_end": _PERIOD_ONE_END,
-                    "spend": 4.0,
-                },
-            ),
-        },
-        daily_spend_update_transactions=None,
-        daily_team_spend_update_transactions=None,
-        daily_org_spend_update_transactions=None,
-        daily_end_user_spend_update_transactions=None,
-        daily_agent_spend_update_transactions=None,
-        daily_customer_member_spend_update_transactions=None,
-        window_spend_update_transactions=None,
-        spend_update_queue=spend_queue,
-        daily_spend_update_queue=DailySpendUpdateQueue(),
-        daily_team_spend_update_queue=DailySpendUpdateQueue(),
-        daily_org_spend_update_queue=DailySpendUpdateQueue(),
-        daily_end_user_spend_update_queue=DailySpendUpdateQueue(),
-        daily_agent_spend_update_queue=DailySpendUpdateQueue(),
-        daily_customer_member_spend_update_queue=DailySpendUpdateQueue(),
-        window_spend_update_queue=None,
+    restored: Final = await _requeued(
+        {"key_list_transactions": {"key": 1.0}, "budget_period_charges": (_key_charge(_PERIOD_ONE_END, 4.0),)}
     )
 
-    restored: Final = await spend_queue.flush_and_get_aggregated_db_spend_update_transactions()
     assert restored["key_list_transactions"] == {"key": 1.0}
     assert "budget_period_charges" not in restored

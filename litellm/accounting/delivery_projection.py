@@ -6,14 +6,24 @@ from urllib.parse import quote
 
 from litellm.accounting.projection import Contribution, project
 from litellm.proxy._types import BudgetPeriodCharge
-from litellm.proxy.db.budget_period_charges import PERIOD_END_VALUE, PERIOD_ENTITY_BY_TABLE, with_charges
+from litellm.proxy.db.budget_period_charges import (
+    PERIOD_DURATION_VALUE,
+    PERIOD_END_VALUE,
+    PERIOD_ENTITY_BY_TABLE,
+    with_charges,
+)
 from litellm.repositories.accounting_delivery_repository import DeliveryProjection
 
 
 def _destination(contribution: Contribution) -> tuple[str, tuple[tuple[str, str], ...], str]:
     values: Final = dict(contribution.values)
-    period: Final = "window_start" if contribution.table == "LiteLLM_BudgetWindowSpend" else PERIOD_END_VALUE
-    return contribution.table, contribution.key, values.get(period) or ""
+    if contribution.table == "LiteLLM_BudgetWindowSpend":
+        return contribution.table, contribution.key, values.get("window_start") or ""
+    return (
+        contribution.table,
+        contribution.key,
+        f"{values.get(PERIOD_END_VALUE) or ''} {values.get(PERIOD_DURATION_VALUE) or ''}",
+    )
 
 
 def _sum(contributions: tuple[Contribution, ...]) -> Contribution:
@@ -95,12 +105,18 @@ def _entity_totals(contributions: tuple[Contribution, ...], table: str) -> tuple
 
 def _period_charge(item: Contribution) -> BudgetPeriodCharge | None:
     entity: Final = PERIOD_ENTITY_BY_TABLE.get(item.table)
-    period_end: Final = dict(item.values).get(PERIOD_END_VALUE)
+    values: Final = dict(item.values)
+    period_end: Final = values.get(PERIOD_END_VALUE)
+    duration: Final = values.get(PERIOD_DURATION_VALUE)
     spend: Final = float(dict(item.increments).get("spend", 0))
-    if entity is None or not period_end or not spend > 0:
+    if entity is None or not period_end or not duration or not spend > 0:
         return None
     return BudgetPeriodCharge(
-        field=entity.field, entity_id=_entity_key(item), budget_period_end=period_end, spend=spend
+        field=entity.field,
+        entity_id=_entity_key(item),
+        budget_period_end=period_end,
+        budget_duration=duration,
+        spend=spend,
     )
 
 

@@ -6628,18 +6628,32 @@ _PERIOD_ONE: Final = datetime(2026, 11, 1, tzinfo=timezone.utc)
 _PERIOD_TWO: Final = datetime(2026, 12, 1, tzinfo=timezone.utc)
 _PERIOD_ONE_END: Final = "2026-11-01T00:00:00.000000"
 _PERIOD_TWO_END: Final = "2026-12-01T00:00:00.000000"
-_AUTH_BOUNDARIES: Final = {
+_AUTH_PERIODS: Final = {
     "user_api_key_budget_reset_at": "2026-11-01T00:00:00+00:00",
+    "user_api_key_budget_duration": "30d",
     "user_api_key_user_budget_reset_at": "2026-11-01T00:00:00Z",
+    "user_api_key_user_budget_duration": "30d",
     "user_api_key_team_budget_reset_at": "2026-11-01T00:00:00",
+    "user_api_key_team_budget_duration": "30d",
+}
+_ALL_PERIOD_ONE: Final = {
+    (Litellm_EntityType.KEY, "test-token"): (_PERIOD_ONE_END, "30d"),
+    (Litellm_EntityType.USER, "test-user"): (_PERIOD_ONE_END, "30d"),
+    (Litellm_EntityType.TEAM, "test-team"): (_PERIOD_ONE_END, "30d"),
 }
 
 
-async def _spend_queued_by_a_request_recorded_at(
-    recorded_at: datetime, boundaries: Mapping[str, object], monkeypatch: pytest.MonkeyPatch
+async def _spend_queued_by_a_request(
+    started: datetime,
+    completed: datetime,
+    auth_metadata: Mapping[str, object],
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    rollover: bool = False,
 ) -> list[SpendUpdateQueueItem]:
     monkeypatch.setattr(litellm, "max_budget", 100.0)
-    db_writer: Final = DBSpendUpdateWriter(wall_clock=lambda: recorded_at)
+    monkeypatch.setattr(litellm, "budget_rollover", rollover)
+    db_writer: Final = DBSpendUpdateWriter(wall_clock=lambda: _PERIOD_TWO + timedelta(days=365))
     prisma: Final = _tool_usage_prisma()
     prisma.get_request_status = MagicMock(return_value="success")
     with (
@@ -6660,52 +6674,99 @@ async def _spend_queued_by_a_request_recorded_at(
                 "call_type": "acompletion",
                 "litellm_call_id": "req-budget-period",
                 "litellm_params": {
-                    "metadata": {"user_api_key": "hashed-key", "user_api_key_team_id": "test-team", **boundaries}
+                    "metadata": {"user_api_key": "hashed-key", "user_api_key_team_id": "test-team", **auth_metadata}
                 },
             },
             completion_response=litellm.ModelResponse(
                 model="gpt-5.6-luna", usage=litellm.Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15)
             ),
-            start_time=recorded_at,
-            end_time=recorded_at,
+            start_time=started,
+            end_time=completed,
             response_cost=2.0,
         )
         await drain_logging_tasks()
     return await db_writer.spend_update_queue.flush_all_updates_from_in_memory_queue()
 
 
+_JUST_BEFORE: Final = _PERIOD_ONE - timedelta(microseconds=1)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "recorded_at, boundaries, named",
+    "started, completed, auth_metadata, rollover, named",
     [
         pytest.param(
-            _PERIOD_ONE - timedelta(microseconds=1),
-            _AUTH_BOUNDARIES,
-            {
-                (Litellm_EntityType.KEY, "test-token"): _PERIOD_ONE_END,
-                (Litellm_EntityType.USER, "test-user"): _PERIOD_ONE_END,
-                (Litellm_EntityType.TEAM, "test-team"): _PERIOD_ONE_END,
-            },
-            id="recorded just before the boundary",
+            _JUST_BEFORE,
+            _JUST_BEFORE,
+            _AUTH_PERIODS,
+            False,
+            _ALL_PERIOD_ONE,
+            id="completed before, logged a year later",
         ),
-        pytest.param(_PERIOD_ONE, _AUTH_BOUNDARIES, {}, id="recorded exactly at the boundary"),
-        pytest.param(_PERIOD_ONE + timedelta(days=1), _AUTH_BOUNDARIES, {}, id="stale cached boundary"),
-        pytest.param(_PERIOD_ONE - timedelta(days=1), {}, {}, id="auth carried no boundary"),
+        pytest.param(_JUST_BEFORE, _PERIOD_ONE, _AUTH_PERIODS, False, {}, id="completed exactly at the boundary"),
         pytest.param(
-            _PERIOD_ONE - timedelta(days=1), {"user_api_key_budget_reset_at": "soon"}, {}, id="unparseable boundary"
+            _JUST_BEFORE,
+            _PERIOD_ONE + timedelta(seconds=1),
+            _AUTH_PERIODS,
+            False,
+            {},
+            id="started before and completed after the boundary",
+        ),
+        pytest.param(
+            _PERIOD_ONE + timedelta(days=1),
+            _PERIOD_ONE + timedelta(days=1),
+            _AUTH_PERIODS,
+            False,
+            {},
+            id="stale cached boundary",
+        ),
+        pytest.param(
+            _PERIOD_ONE,
+            _PERIOD_ONE + timedelta(microseconds=200),
+            {
+                **_AUTH_PERIODS,
+                "user_api_key_budget_reset_at": "2026-11-01T00:00:00.000600+00:00",
+                "user_api_key_user_budget_reset_at": "2026-11-01T00:00:00.000600Z",
+                "user_api_key_team_budget_reset_at": "2026-11-01T00:00:00.000600",
+            },
+            False,
+            {},
+            id="completed inside the millisecond the database rounds the boundary into",
+        ),
+        pytest.param(
+            _JUST_BEFORE,
+            _JUST_BEFORE,
+            {key: value for key, value in _AUTH_PERIODS.items() if not key.endswith("_duration")},
+            False,
+            {},
+            id="auth carried no budget duration",
+        ),
+        pytest.param(_JUST_BEFORE, _JUST_BEFORE, {}, False, {}, id="auth carried no boundary"),
+        pytest.param(
+            _JUST_BEFORE,
+            _JUST_BEFORE,
+            {**_AUTH_PERIODS, "user_api_key_budget_reset_at": "soon"},
+            False,
+            {key: period for key, period in _ALL_PERIOD_ONE.items() if key[0] != Litellm_EntityType.KEY},
+            id="unparseable key boundary",
+        ),
+        pytest.param(
+            _JUST_BEFORE, _JUST_BEFORE, _AUTH_PERIODS, True, {}, id="global rollover when the charge completed"
         ),
     ],
 )
-async def test_a_charge_names_its_budget_period_only_when_recorded_strictly_before_the_boundary_auth_saw(
+async def test_a_charge_names_its_budget_period_only_when_it_completed_strictly_before_the_boundary_auth_saw(
     monkeypatch: pytest.MonkeyPatch,
-    recorded_at: datetime,
-    boundaries: Mapping[str, object],
-    named: Mapping[tuple[Litellm_EntityType, str], str],
+    started: datetime,
+    completed: datetime,
+    auth_metadata: Mapping[str, object],
+    rollover: bool,
+    named: Mapping[tuple[Litellm_EntityType, str], tuple[str, str]],
 ) -> None:
-    queued: Final = await _spend_queued_by_a_request_recorded_at(recorded_at, boundaries, monkeypatch)
+    queued: Final = await _spend_queued_by_a_request(started, completed, auth_metadata, monkeypatch, rollover=rollover)
 
     assert {
-        (item["entity_type"], item["entity_id"]): item["budget_period_end"]
+        (item["entity_type"], item["entity_id"]): (item["budget_period_end"], item["budget_duration"])
         for item in queued
         if "budget_period_end" in item
     } == named
@@ -6716,7 +6777,13 @@ async def test_a_charge_names_its_budget_period_only_when_recorded_strictly_befo
 
 
 def _period_charge(field: str, entity_id: str, period_end: str, spend: float) -> dict[str, object]:
-    return {"field": field, "entity_id": entity_id, "budget_period_end": period_end, "spend": spend}
+    return {
+        "field": field,
+        "entity_id": entity_id,
+        "budget_period_end": period_end,
+        "budget_duration": "30d",
+        "spend": spend,
+    }
 
 
 def _transactions_with_closed_period_charges() -> dict[str, object]:
@@ -6742,9 +6809,9 @@ def _updated_table(sql: str) -> str:
 
 
 _PERIOD_ONE_REVERSALS: Final = {
-    ("LiteLLM_VerificationToken", "key", "2.0", _PERIOD_ONE_END),
-    ("LiteLLM_UserTable", "user", "3.0", _PERIOD_ONE_END),
-    ("LiteLLM_TeamTable", "team", "2.0", _PERIOD_ONE_END),
+    ("LiteLLM_VerificationToken", "key", "2.0", _PERIOD_ONE_END, "30d"),
+    ("LiteLLM_UserTable", "user", "3.0", _PERIOD_ONE_END, "30d"),
+    ("LiteLLM_TeamTable", "team", "2.0", _PERIOD_ONE_END, "30d"),
 }
 
 
@@ -6755,7 +6822,7 @@ _PERIOD_ONE_REVERSALS: Final = {
         pytest.param(
             _PERIOD_TWO + timedelta(seconds=1),
             False,
-            _PERIOD_ONE_REVERSALS | {("LiteLLM_VerificationToken", "key", "3.0", _PERIOD_TWO_END)},
+            _PERIOD_ONE_REVERSALS | {("LiteLLM_VerificationToken", "key", "3.0", _PERIOD_TWO_END, "30d")},
             id="both boundaries passed",
         ),
         pytest.param(_PERIOD_ONE + timedelta(seconds=1), False, _PERIOD_ONE_REVERSALS, id="second boundary ahead"),

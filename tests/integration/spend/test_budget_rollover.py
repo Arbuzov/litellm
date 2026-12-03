@@ -523,6 +523,7 @@ async def test_a_late_charge_from_a_closed_budget_period_stays_out_of_the_period
     monkeypatch.delenv("DATABASE_URL_READ_REPLICA", raising=False)
     monkeypatch.setattr(litellm, "budget_rollover", False)
     closed_end: Final = "2030-01-01T00:00:00.000000"
+    unrounded_end: Final = "2030-01-10T00:00:00.000600"
     open_end: Final = "2030-01-20T00:00:00.000000"
     next_end: Final = "2030-02-01T00:00:00"
     with proxy.scenario() as scenario:
@@ -531,27 +532,43 @@ async def test_a_late_charge_from_a_closed_budget_period_stays_out_of_the_period
         rollover_user: Final = scenario.user()
         advanced_team: Final = scenario.team()
         unreset_team: Final = scenario.team()
+        rescheduled_team: Final = scenario.team()
+        rounded_team: Final = scenario.team()
         write_rows(
-            'UPDATE "LiteLLM_VerificationToken" SET spend = 0, total_spend = 0, budget_reset_at = %s WHERE token = %s',
+            "UPDATE \"LiteLLM_VerificationToken\" SET spend = 0, total_spend = 0, budget_duration = '30d', "
+            "budget_reset_at = %s WHERE token = %s",
             (next_end, token),
         )
         write_rows(
-            'UPDATE "LiteLLM_UserTable" SET spend = 0, budget_reset_at = %s, rollover_max_budget = NULL '
-            "WHERE user_id = %s",
+            "UPDATE \"LiteLLM_UserTable\" SET spend = 0, budget_duration = '30d', budget_reset_at = %s, "
+            "rollover_max_budget = NULL, rollover_credit = NULL WHERE user_id = %s",
             (next_end, user),
         )
         write_rows(
-            'UPDATE "LiteLLM_UserTable" SET spend = 0, budget_reset_at = %s, max_budget = 10, rollover_max_budget = 20 '
-            "WHERE user_id = %s",
+            "UPDATE \"LiteLLM_UserTable\" SET spend = 0, budget_duration = '30d', budget_reset_at = %s, "
+            "max_budget = 10, rollover_max_budget = 20 WHERE user_id = %s",
             (next_end, rollover_user),
         )
-        for reset_at, team in ((next_end, advanced_team), (closed_end, unreset_team)):
+        for reset_at, duration, team in (
+            (next_end, "30d", advanced_team),
+            (closed_end, "30d", unreset_team),
+            (next_end, "90d", rescheduled_team),
+            (unrounded_end, "30d", rounded_team),
+        ):
             write_rows(
-                'UPDATE "LiteLLM_TeamTable" SET spend = 0, budget_reset_at = %s WHERE team_id = %s', (reset_at, team)
+                'UPDATE "LiteLLM_TeamTable" SET spend = 0, budget_duration = %s, budget_reset_at = %s '
+                "WHERE team_id = %s",
+                (duration, reset_at, team),
             )
 
         def charge(field: str, entity_id: str, period_end: str) -> dict[str, object]:
-            return {"field": field, "entity_id": entity_id, "budget_period_end": period_end, "spend": 2.0}
+            return {
+                "field": field,
+                "entity_id": entity_id,
+                "budget_period_end": period_end,
+                "budget_duration": "30d",
+                "spend": 2.0,
+            }
 
         writer: Final = DBSpendUpdateWriter(wall_clock=lambda: datetime(2030, 1, 15, tzinfo=timezone.utc))
         async with connected_proxy_prisma() as client:
@@ -563,7 +580,12 @@ async def test_a_late_charge_from_a_closed_budget_period_stays_out_of_the_period
                     "user_list_transactions": {user: 2.0, rollover_user: 2.0},
                     "end_user_list_transactions": {},
                     "key_list_transactions": {token: 2.0},
-                    "team_list_transactions": {advanced_team: 2.0, unreset_team: 2.0},
+                    "team_list_transactions": {
+                        advanced_team: 2.0,
+                        unreset_team: 2.0,
+                        rescheduled_team: 2.0,
+                        rounded_team: 2.0,
+                    },
                     "team_member_list_transactions": {},
                     "org_list_transactions": {},
                     "org_member_list_transactions": {},
@@ -580,6 +602,8 @@ async def test_a_late_charge_from_a_closed_budget_period_stays_out_of_the_period
                         charge("user_list_transactions", rollover_user, closed_end),
                         charge("team_list_transactions", advanced_team, open_end),
                         charge("team_list_transactions", unreset_team, closed_end),
+                        charge("team_list_transactions", rescheduled_team, closed_end),
+                        charge("team_list_transactions", rounded_team, unrounded_end),
                     ),
                 },
             )
@@ -591,6 +615,10 @@ async def test_a_late_charge_from_a_closed_budget_period_stays_out_of_the_period
             'SELECT user_id, spend FROM "LiteLLM_UserTable" WHERE user_id IN (%s, %s) ORDER BY spend',
             (user, rollover_user),
         ) == [{"user_id": user, "spend": 0.0}, {"user_id": rollover_user, "spend": 2.0}]
-        assert proxy.rows(
-            'SELECT spend FROM "LiteLLM_TeamTable" WHERE team_id IN (%s, %s)', (advanced_team, unreset_team)
-        ) == [{"spend": 2.0}, {"spend": 2.0}]
+        assert (
+            proxy.rows(
+                'SELECT spend FROM "LiteLLM_TeamTable" WHERE team_id IN (%s, %s, %s, %s)',
+                (advanced_team, unreset_team, rescheduled_team, rounded_team),
+            )
+            == [{"spend": 2.0}] * 4
+        )

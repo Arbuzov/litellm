@@ -196,7 +196,7 @@ def _requeued_items(
         if period_entity is None
         else requeue_parts(charges.get((period_entity.field, entity_id), ()), cost)
     )
-    return tuple(spend_update_item(entity_type, entity_id, part_cost, period_end) for part_cost, period_end in parts)
+    return tuple(spend_update_item(entity_type, entity_id, part_cost, period) for part_cost, period in parts)
 
 
 class RedisUpdateBuffer:
