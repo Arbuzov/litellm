@@ -1,18 +1,41 @@
 import asyncio
+from math import inf
 from typing import Final
 
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import LITELLM_ASYNCIO_QUEUE_MAXSIZE
 from litellm.proxy._types import (
+    BudgetPeriodCharge,
     DBSpendUpdateTransactions,
     Litellm_EntityType,
     SpendUpdateQueueItem,
+)
+from litellm.proxy.db.budget_period_charges import (
+    PERIOD_ENTITY_BY_TYPE,
+    canonical_period_end,
+    summed_charges,
+    with_charges,
 )
 from litellm.proxy.db.db_transaction_queue.base_update_queue import (
     BaseUpdateQueue,
     service_logger_obj,
 )
 from litellm.types.services import ServiceTypes
+
+
+def _budget_period_charge(update: SpendUpdateQueueItem) -> BudgetPeriodCharge | None:
+    entity_type: Final = update.get("entity_type")
+    entity: Final = None if entity_type is None else PERIOD_ENTITY_BY_TYPE.get(entity_type)
+    period_end: Final = canonical_period_end(update.get("budget_period_end"))
+    entity_id: Final = update.get("entity_id")
+    spend: Final = update.get("response_cost")
+    if entity is None or period_end is None or not entity_id or spend is None or not 0 < spend < inf:
+        return None
+    return BudgetPeriodCharge(field=entity.field, entity_id=entity_id, budget_period_end=period_end, spend=spend)
+
+
+def _budget_period_charges(updates: list[SpendUpdateQueueItem]) -> tuple[BudgetPeriodCharge, ...]:
+    return summed_charges(charge for update in updates if (charge := _budget_period_charge(update)) is not None)
 
 
 class SpendUpdateQueue(BaseUpdateQueue):
@@ -113,7 +136,7 @@ class SpendUpdateQueue(BaseUpdateQueue):
         Value=SpendUpdateQueueItem
         """
         for update in updates:
-            _key = f"{update.get('entity_type')}:{update.get('entity_id')}"
+            _key = f"{update.get('entity_type')}:{update.get('entity_id')}:{update.get('budget_period_end') or ''}"
             if _key not in _in_memory_map:
                 # avoid mutating caller-owned dicts while aggregating queue entries
                 _in_memory_map[_key] = update.copy()
@@ -267,7 +290,7 @@ class SpendUpdateQueue(BaseUpdateQueue):
 
             transactions_dict[entity_id] += response_cost or 0
 
-        return db_spend_update_transactions
+        return with_charges(db_spend_update_transactions, _budget_period_charges(updates))
 
     async def _emit_new_item_added_to_queue_event(
         self,

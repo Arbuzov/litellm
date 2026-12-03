@@ -15,6 +15,7 @@ from litellm.constants import (
 )
 from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import GuardrailCostByUnitEntry
 from litellm.proxy.common_utils.customer_usage import CUSTOMER_USAGE_METADATA_KEY, CustomerUsageAttribution
+from litellm.proxy.db.budget_period_charges import PERIOD_END_VALUE, canonical_period_end, ledger_period_key
 from litellm.proxy.db.daily_spend_bulk_upsert import DAILY_SPEND_TABLES, daily_spend_entity_ids
 from litellm.proxy.db.model_insights_tasks import load_model_insight_tasks
 from litellm.proxy.db.model_usage_rollup import date_from_start_time, utc_date_from_start_time
@@ -94,28 +95,33 @@ def _customer_ids(metadata: Mapping[str, object]) -> Mapping[str, str | None]:
     }
 
 
+def _period_values(entities: Mapping[str, object], ledger_entity: str | None) -> tuple[tuple[str, str | None], ...]:
+    end: Final = None if ledger_entity is None else canonical_period_end(entities.get(ledger_period_key(ledger_entity)))
+    return () if end is None else ((PERIOD_END_VALUE, end),)
+
+
 def _entity_contributions(row: Mapping[str, object], metadata: Mapping[str, object]) -> tuple[Contribution, ...]:
     spend: Final = _number(row.get("spend"))
     entities: Final = _fields(metadata.get("accounting_entities"))
     customer: Final = _customer_ids(metadata)
     identities: Final = (
-        ("LiteLLM_VerificationToken", "token", entities.get("api_key")),
-        ("LiteLLM_UserTable", "user_id", entities.get("user")),
-        ("LiteLLM_UserTable", "user_id", entities.get("proxy_budget_name")),
-        ("LiteLLM_TeamTable", "team_id", entities.get("team_id")),
-        ("LiteLLM_OrganizationTable", "organization_id", entities.get("organization_id")),
-        ("LiteLLM_EndUserTable", "user_id", entities.get("end_user")),
-        ("LiteLLM_CustomerOrganizationTable", "customer_org_id", customer["customer_org_id"]),
-        ("LiteLLM_CustomerTeamTable", "customer_team_id", customer["customer_team_id"]),
-        ("LiteLLM_CustomerMemberTable", "customer_member_id", customer["customer_member_id"]),
-        ("LiteLLM_AgentsTable", "agent_id", entities.get("agent_id")),
-        ("LiteLLM_ProjectTable", "project_id", entities.get("project_id")),
+        ("LiteLLM_VerificationToken", "token", entities.get("api_key"), "api_key"),
+        ("LiteLLM_UserTable", "user_id", entities.get("user"), "user"),
+        ("LiteLLM_UserTable", "user_id", entities.get("proxy_budget_name"), None),
+        ("LiteLLM_TeamTable", "team_id", entities.get("team_id"), "team_id"),
+        ("LiteLLM_OrganizationTable", "organization_id", entities.get("organization_id"), None),
+        ("LiteLLM_EndUserTable", "user_id", entities.get("end_user"), None),
+        ("LiteLLM_CustomerOrganizationTable", "customer_org_id", customer["customer_org_id"], None),
+        ("LiteLLM_CustomerTeamTable", "customer_team_id", customer["customer_team_id"], None),
+        ("LiteLLM_CustomerMemberTable", "customer_member_id", customer["customer_member_id"], None),
+        ("LiteLLM_AgentsTable", "agent_id", entities.get("agent_id"), None),
+        ("LiteLLM_ProjectTable", "project_id", entities.get("project_id"), None),
     )
     groups: Final = _STRINGS.validate_python(metadata.get("accounting_model_access_groups", ()))
     return (
         *(
-            _spend(table, ((column, identity),), spend)
-            for table, column, identity in identities
+            Contribution(table, ((column, identity),), (("spend", spend),), _period_values(entities, ledger_entity))
+            for table, column, identity, ledger_entity in identities
             if isinstance(identity, str)
         ),
         *(_spend("LiteLLM_TagTable", (("tag_name", tag),), spend) for tag in _tags(row) if tag),

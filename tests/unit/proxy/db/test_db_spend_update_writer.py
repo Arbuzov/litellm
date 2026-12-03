@@ -6622,3 +6622,188 @@ async def test_a_row_without_a_caller_session_or_cost_adds_nothing(litellm_param
 
     assert await totals.read("hashed-key", "cc-session-1") is None
     assert await totals.read("hashed-key", "minted-1") is None
+
+
+_PERIOD_ONE: Final = datetime(2026, 11, 1, tzinfo=timezone.utc)
+_PERIOD_TWO: Final = datetime(2026, 12, 1, tzinfo=timezone.utc)
+_PERIOD_ONE_END: Final = "2026-11-01T00:00:00.000000"
+_PERIOD_TWO_END: Final = "2026-12-01T00:00:00.000000"
+_AUTH_BOUNDARIES: Final = {
+    "user_api_key_budget_reset_at": "2026-11-01T00:00:00+00:00",
+    "user_api_key_user_budget_reset_at": "2026-11-01T00:00:00Z",
+    "user_api_key_team_budget_reset_at": "2026-11-01T00:00:00",
+}
+
+
+async def _spend_queued_by_a_request_recorded_at(
+    recorded_at: datetime, boundaries: Mapping[str, object], monkeypatch: pytest.MonkeyPatch
+) -> list[SpendUpdateQueueItem]:
+    monkeypatch.setattr(litellm, "max_budget", 100.0)
+    db_writer: Final = DBSpendUpdateWriter(wall_clock=lambda: recorded_at)
+    prisma: Final = _tool_usage_prisma()
+    prisma.get_request_status = MagicMock(return_value="success")
+    with (
+        patch("litellm.proxy.proxy_server.disable_spend_logs", False),
+        patch("litellm.proxy.proxy_server.prisma_client", prisma),
+        patch("litellm.proxy.proxy_server.user_api_key_cache", MagicMock()),
+        patch("litellm.proxy.proxy_server.litellm_proxy_budget_name", "proxy-budget"),
+    ):
+        await db_writer.update_database(
+            token="test-token",
+            user_id="test-user",
+            end_user_id="end-user",
+            team_id="test-team",
+            org_id="test-org",
+            kwargs={
+                "model": "gpt-5.6-luna",
+                "custom_llm_provider": "openai",
+                "call_type": "acompletion",
+                "litellm_call_id": "req-budget-period",
+                "litellm_params": {
+                    "metadata": {"user_api_key": "hashed-key", "user_api_key_team_id": "test-team", **boundaries}
+                },
+            },
+            completion_response=litellm.ModelResponse(
+                model="gpt-5.6-luna", usage=litellm.Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15)
+            ),
+            start_time=recorded_at,
+            end_time=recorded_at,
+            response_cost=2.0,
+        )
+        await drain_logging_tasks()
+    return await db_writer.spend_update_queue.flush_all_updates_from_in_memory_queue()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "recorded_at, boundaries, named",
+    [
+        pytest.param(
+            _PERIOD_ONE - timedelta(microseconds=1),
+            _AUTH_BOUNDARIES,
+            {
+                (Litellm_EntityType.KEY, "test-token"): _PERIOD_ONE_END,
+                (Litellm_EntityType.USER, "test-user"): _PERIOD_ONE_END,
+                (Litellm_EntityType.TEAM, "test-team"): _PERIOD_ONE_END,
+            },
+            id="recorded just before the boundary",
+        ),
+        pytest.param(_PERIOD_ONE, _AUTH_BOUNDARIES, {}, id="recorded exactly at the boundary"),
+        pytest.param(_PERIOD_ONE + timedelta(days=1), _AUTH_BOUNDARIES, {}, id="stale cached boundary"),
+        pytest.param(_PERIOD_ONE - timedelta(days=1), {}, {}, id="auth carried no boundary"),
+        pytest.param(
+            _PERIOD_ONE - timedelta(days=1), {"user_api_key_budget_reset_at": "soon"}, {}, id="unparseable boundary"
+        ),
+    ],
+)
+async def test_a_charge_names_its_budget_period_only_when_recorded_strictly_before_the_boundary_auth_saw(
+    monkeypatch: pytest.MonkeyPatch,
+    recorded_at: datetime,
+    boundaries: Mapping[str, object],
+    named: Mapping[tuple[Litellm_EntityType, str], str],
+) -> None:
+    queued: Final = await _spend_queued_by_a_request_recorded_at(recorded_at, boundaries, monkeypatch)
+
+    assert {
+        (item["entity_type"], item["entity_id"]): item["budget_period_end"]
+        for item in queued
+        if "budget_period_end" in item
+    } == named
+    charged: Final = {(item["entity_type"], item["entity_id"]): item["response_cost"] for item in queued}
+    assert charged[(Litellm_EntityType.USER, "proxy-budget")] == 2.0
+    assert charged[(Litellm_EntityType.ORGANIZATION, "test-org")] == 2.0
+    assert all(cost == 2.0 for cost in charged.values())
+
+
+def _period_charge(field: str, entity_id: str, period_end: str, spend: float) -> dict[str, object]:
+    return {"field": field, "entity_id": entity_id, "budget_period_end": period_end, "spend": spend}
+
+
+def _transactions_with_closed_period_charges() -> dict[str, object]:
+    return {
+        **_empty_spend_transactions(
+            key_list_transactions={"key": 10.0, "over-charged-key": 1.0},
+            user_list_transactions={"user": 3.0, "proxy-budget": 3.0},
+            team_list_transactions={"team": 2.0},
+            org_list_transactions={"org": 5.0},
+        ),
+        "budget_period_charges": (
+            _period_charge("key_list_transactions", "key", _PERIOD_ONE_END, 2.0),
+            _period_charge("key_list_transactions", "key", _PERIOD_TWO_END, 3.0),
+            _period_charge("key_list_transactions", "over-charged-key", _PERIOD_ONE_END, 4.0),
+            _period_charge("user_list_transactions", "user", _PERIOD_ONE_END, 3.0),
+            _period_charge("team_list_transactions", "team", _PERIOD_ONE_END, 2.0),
+        ),
+    }
+
+
+def _updated_table(sql: str) -> str:
+    return sql.split('"')[1]
+
+
+_PERIOD_ONE_REVERSALS: Final = {
+    ("LiteLLM_VerificationToken", "key", "2.0", _PERIOD_ONE_END),
+    ("LiteLLM_UserTable", "user", "3.0", _PERIOD_ONE_END),
+    ("LiteLLM_TeamTable", "team", "2.0", _PERIOD_ONE_END),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "now, rollover, reversals",
+    [
+        pytest.param(
+            _PERIOD_TWO + timedelta(seconds=1),
+            False,
+            _PERIOD_ONE_REVERSALS | {("LiteLLM_VerificationToken", "key", "3.0", _PERIOD_TWO_END)},
+            id="both boundaries passed",
+        ),
+        pytest.param(_PERIOD_ONE + timedelta(seconds=1), False, _PERIOD_ONE_REVERSALS, id="second boundary ahead"),
+        pytest.param(_PERIOD_ONE, False, set(), id="at the boundary"),
+        pytest.param(_PERIOD_TWO + timedelta(seconds=1), True, set(), id="global rollover carries closed spend"),
+    ],
+)
+async def test_closed_period_spend_is_taken_back_from_the_resettable_counter_after_the_full_increment(
+    monkeypatch: pytest.MonkeyPatch, now: datetime, rollover: bool, reversals: set[tuple[str, ...]]
+) -> None:
+    monkeypatch.setattr(litellm, "budget_rollover", rollover)
+    batcher: Final = MagicMock()
+    prisma: Final = MagicMock()
+    prisma.db.tx = MagicMock(return_value=_good_tx(batcher))
+
+    await DBSpendUpdateWriter(wall_clock=lambda: now)._commit_spend_updates_to_db(
+        prisma_client=prisma,
+        n_retry_times=0,
+        proxy_logging_obj=MagicMock(),
+        db_spend_update_transactions=_transactions_with_closed_period_charges(),
+    )
+
+    names: Final = [name for name, _, _ in batcher.mock_calls]
+    raw: Final = [(index, args) for index, (name, args, _) in enumerate(batcher.mock_calls) if name == "execute_raw"]
+    assert {(_updated_table(sql), *params) for _, (sql, *params) in raw} == reversals
+    assert all(_updated_table(sql).lower() + ".update_many" in names[:index] for index, (sql, *_) in raw)
+    key_writes: Final = batcher.litellm_verificationtoken.update_many.call_args_list
+    key_increments: Final = {write.kwargs["where"]["token"]: write.kwargs["data"] for write in key_writes}
+    assert key_increments["key"]["spend"] == key_increments["key"]["total_spend"] == {"increment": 10.0}
+    user_writes: Final = batcher.litellm_usertable.update_many.call_args_list
+    assert {write.kwargs["where"]["user_id"]: write.kwargs["data"]["spend"] for write in user_writes} == {
+        "user": {"increment": 3.0},
+        "proxy-budget": {"increment": 3.0},
+    }
+
+
+def test_a_partially_committed_flush_requeues_only_the_budget_periods_of_tables_still_owed() -> None:
+    left: Final = _spend_tables_left_to_send(
+        _transactions_with_closed_period_charges(),
+        ["org_list_transactions", "org_member_list_transactions", "team_list_transactions", "user_list_transactions"],
+        ConnectionError(),
+    )
+
+    assert left is not None
+    assert left["key_list_transactions"] == {"key": 10.0, "over-charged-key": 1.0}
+    assert left["user_list_transactions"] is None and left["team_list_transactions"] is None
+    assert sorted((charge["entity_id"], charge["budget_period_end"]) for charge in left["budget_period_charges"]) == [
+        ("key", _PERIOD_ONE_END),
+        ("key", _PERIOD_TWO_END),
+        ("over-charged-key", _PERIOD_ONE_END),
+    ]
