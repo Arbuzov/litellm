@@ -105,6 +105,7 @@ from litellm.proxy.utils import (  # noqa: F401  # legacy module exports
     handle_exception_on_proxy,
     premium_user_check,
 )
+from litellm.repositories import budget_limits_repository
 from litellm.repositories.chunked_in import find_many_in
 from litellm.repositories.team_repository import TeamRepository
 from litellm.repositories.user_repository import UserRepository
@@ -254,14 +255,17 @@ class UserProvisionerHelpers:
             new_teams=new_teams,
         )
 
-        updated_user: Final = await _table(UserRepository(prisma_client)).update(
-            where={"user_id": existing_user.user_id},
-            data={
+        updated_user: Final = await budget_limits_repository.write_preserving_reset_record(
+            prisma_client,
+            "LiteLLM_UserTable",
+            existing_user.user_id,
+            {
                 "user_email": new_user_request.user_email,
                 "user_alias": new_user_request.user_alias,
                 "metadata": safe_dumps(new_user_request.metadata),
                 **({"user_role": new_user_request.user_role} if admin_group is not None else {}),
             },
+            lambda tx, preserved: tx.litellm_usertable.update(where={"user_id": existing_user.user_id}, data=preserved),
         )
 
         return await ScimTransformations.transform_litellm_user_to_scim_user(updated_user)
@@ -1278,9 +1282,14 @@ async def _set_user_keys_blocked(user_id: str, blocked: bool) -> int:
             new_metadata = {**current_metadata, SCIM_BLOCKED_METADATA_KEY: True}
         else:
             new_metadata = {k: v for k, v in current_metadata.items() if k != SCIM_BLOCKED_METADATA_KEY}
-        await _table(VerificationTokenRepository(prisma_client)).update(
-            where={"token": key_row.token},
-            data={"blocked": blocked, "metadata": safe_dumps(new_metadata)},
+        await budget_limits_repository.write_preserving_reset_record(
+            prisma_client,
+            "LiteLLM_VerificationToken",
+            key_row.token,
+            {"blocked": blocked, "metadata": safe_dumps(new_metadata)},
+            lambda tx, preserved, token=key_row.token: tx.litellm_verificationtoken.update(
+                where={"token": token}, data=preserved
+            ),
         )
 
     for key_row in affected_keys:
@@ -2026,9 +2035,12 @@ async def update_user(
                 user.groups or [], admin_group, _default_scim_user_role()
             )
 
-        updated_user: Final = await _table(UserRepository(prisma_client)).update(
-            where={"user_id": user_id},
-            data=update_data,
+        updated_user: Final = await budget_limits_repository.write_preserving_reset_record(
+            prisma_client,
+            "LiteLLM_UserTable",
+            user_id,
+            update_data,
+            lambda tx, preserved: tx.litellm_usertable.update(where={"user_id": user_id}, data=preserved),
         )
         from litellm.proxy.proxy_server import user_api_key_cache
 
@@ -2878,9 +2890,12 @@ async def patch_user(
 
             update_data["metadata"] = safe_dumps(update_data["metadata"])
 
-        updated_user: Final = await _table(UserRepository(prisma_client)).update(
-            where={"user_id": user_id},
-            data=update_data,
+        updated_user: Final = await budget_limits_repository.write_preserving_reset_record(
+            prisma_client,
+            "LiteLLM_UserTable",
+            user_id,
+            update_data,
+            lambda tx, preserved: tx.litellm_usertable.update(where={"user_id": user_id}, data=preserved),
         )
         from litellm.proxy.proxy_server import user_api_key_cache
 
@@ -3115,9 +3130,12 @@ async def update_group(
         }
 
         # Update team in database
-        await _table(TeamRepository(prisma_client)).update(
-            where={"team_id": group_id},
-            data=update_data,
+        await budget_limits_repository.write_preserving_reset_record(
+            prisma_client,
+            "LiteLLM_TeamTable",
+            group_id,
+            update_data,
+            lambda tx, preserved: tx.litellm_teamtable.update(where={"team_id": group_id}, data=preserved),
         )
         await _evict_group_cache(group_id, existing_team.team_alias)
 
@@ -3399,7 +3417,17 @@ async def _apply_group_patch_updates(
 
     if not update_data:
         return await TeamRepository(prisma_client).table.find_unique(where={"team_id": group_id})
-    updated: Final = await TeamRepository(prisma_client).table.update(where={"team_id": group_id}, data=update_data)
+    updated: Final = (
+        await budget_limits_repository.write_preserving_reset_record(
+            prisma_client,
+            "LiteLLM_TeamTable",
+            group_id,
+            update_data,
+            lambda tx, preserved: tx.litellm_teamtable.update(where={"team_id": group_id}, data=preserved),
+        )
+        if "metadata" in update_data
+        else await TeamRepository(prisma_client).table.update(where={"team_id": group_id}, data=update_data)
+    )
     await _evict_group_cache(group_id, team_alias)
     return updated
 

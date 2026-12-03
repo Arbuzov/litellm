@@ -1,5 +1,6 @@
+import asyncio
 import json
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
@@ -20,6 +21,8 @@ from litellm.proxy.common_utils.reset_budget_job import ResetBudgetJob, _RowRese
 from litellm.proxy.db.budget_period_charges import budget_reset_record
 from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
 from litellm.proxy.utils import PrismaClient
+from litellm.repositories import budget_limits_repository
+from litellm.repositories.budget_limits_repository import ResetRecordTransaction
 from litellm.repositories.budget_repository import BudgetRepository
 from litellm.repositories.unit_of_work import spend_reset_unit_of_work
 from tests.integration._support.prisma_clients import connected_proxy_prisma
@@ -769,3 +772,79 @@ async def test_users_and_teams_keep_late_charges_unless_a_plain_reset_signed_the
             "null_metadata": 2.0,
         }
         assert (team_rows["list_metadata"]["metadata"], team_rows["null_metadata"]["metadata"]) == ("[1, 2]", "null")
+
+
+async def test_a_metadata_replacement_keeps_the_reset_record_a_reset_wrote_around_it(
+    rollover_proxy: Gateway, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proxy: Final = rollover_proxy
+    assert proxy.database_url is not None
+    monkeypatch.setenv("DATABASE_URL", proxy.database_url)
+    monkeypatch.delenv("DATABASE_URL_READ_REPLICA", raising=False)
+    monkeypatch.setattr(litellm, "budget_rollover", False)
+    with proxy.scenario() as scenario:
+        token: Final = sha256(scenario.key().encode()).hexdigest()
+        team: Final = scenario.team()
+        write_rows(
+            "UPDATE \"LiteLLM_VerificationToken\" SET spend = 99, budget_duration = '30d', budget_reset_at = %s, "
+            "metadata = %s::jsonb WHERE token = %s",
+            ("2030-01-01T00:00:00", _UNRELATED_METADATA, token),
+        )
+        write_rows(
+            "UPDATE \"LiteLLM_TeamTable\" SET spend = 99, budget_duration = '30d', budget_reset_at = %s, "
+            "metadata = %s::jsonb WHERE team_id = %s",
+            ("2030-01-01T00:00:00", _UNRELATED_METADATA, team),
+        )
+        forged: Final = {"closed": "2030-01-01T00:00:00.000", "sig": "0" * 64}
+
+        async with connected_proxy_prisma() as client, connected_proxy_prisma() as other:
+            job: Final = ResetBudgetJob(client.proxy_logging_obj, client, reset_record_secret=lambda: _RESET_SECRET)
+            await job._write_key_reset_updates((_key_reset(token, 99.0, _CLOSED),))
+            await client.update_data(
+                token=token, data={"metadata": {"note": "edited after a stale read", "litellm_budget_reset": forged}}
+            )
+
+            locked: Final = asyncio.Event()
+            release: Final = asyncio.Event()
+
+            async def write_after_release(
+                transaction: ResetRecordTransaction, preserved: Mapping[str, object]
+            ) -> object:
+                locked.set()
+                await release.wait()
+                return await transaction.litellm_teamtable.update(where={"team_id": team}, data=preserved)
+
+            edit: Final = asyncio.create_task(
+                budget_limits_repository.write_preserving_reset_record(
+                    client,
+                    "LiteLLM_TeamTable",
+                    team,
+                    {"metadata": json.dumps({"note": "edited while a reset waits"})},
+                    write_after_release,
+                )
+            )
+            await locked.wait()
+            other_job: Final = ResetBudgetJob(other.proxy_logging_obj, other, reset_record_secret=lambda: _RESET_SECRET)
+            reset: Final = asyncio.create_task(
+                other_job._write_team_reset_updates(
+                    (_RowReset(LiteLLM_TeamTable(team_id=team, budget_reset_at=_NEXT, spend=0.0), 99.0, _CLOSED),)
+                )
+            )
+            release.set()
+            await asyncio.gather(edit, reset)
+            await _flush_late_charges(client, keys=(token,), teams=(team,))
+
+        key_row: Final = proxy.rows(
+            "SELECT spend, metadata->>'note' AS note, metadata->'litellm_budget_reset' AS record "
+            'FROM "LiteLLM_VerificationToken" WHERE token = %s',
+            (token,),
+        )[0]
+        team_row: Final = proxy.rows(
+            "SELECT spend, metadata->>'note' AS note, metadata->'litellm_budget_reset' AS record "
+            'FROM "LiteLLM_TeamTable" WHERE team_id = %s',
+            (team,),
+        )[0]
+        assert (key_row["spend"], key_row["note"]) == (0.0, "edited after a stale read")
+        assert key_row["record"] == json.loads(_reset_record("key_list_transactions", token, _CLOSED))
+        assert (team_row["spend"], team_row["note"]) == (0.0, "edited while a reset waits")
+        assert team_row["record"] == json.loads(_reset_record("team_list_transactions", team, _CLOSED))
