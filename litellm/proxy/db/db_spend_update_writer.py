@@ -58,14 +58,14 @@ from litellm.proxy._types import (
     SpendUpdateQueueItem,
     ToolDiscoveryQueueItem,
 )
+from litellm.proxy.common_utils.encrypt_decrypt_utils import get_salt_key
 from litellm.proxy.common_utils.user_api_key_cache import AUTH_OBJECTS_TARGET
 from litellm.proxy.db.budget_period_charges import (
-    AUTH_PERIOD_KEYS,
     BudgetPeriod,
+    auth_period_fields,
     charges_in,
     completed_periods,
-    ledger_duration_key,
-    ledger_period_key,
+    ledger_period_entities,
     queue_period_reversals,
     spend_update_item,
     with_charges,
@@ -881,17 +881,6 @@ def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def _auth_period_fields(kwargs: Mapping[str, object] | None) -> Mapping[str, object]:
-    """Only the named budget period fields, read without validating the rest of the caller's metadata."""
-    params: Final = as_str_mapping((kwargs or MappingProxyType({})).get("litellm_params")) or MappingProxyType({})
-    buckets: Final = tuple(
-        bucket for name in ("litellm_metadata", "metadata") if (bucket := as_str_mapping(params.get(name))) is not None
-    )
-    return MappingProxyType(
-        {key: next((bucket[key] for bucket in buckets if key in bucket), None) for key in AUTH_PERIOD_KEYS}
-    )
-
-
 class DBSpendUpdateWriter:
     """
     Module responsible for
@@ -906,9 +895,11 @@ class DBSpendUpdateWriter:
         accounting_clock: Callable[[], float] = time.monotonic,
         session_spend_totals: SessionSpendTotals | None = None,
         wall_clock: Callable[[], datetime] = _utc_now,
+        reset_record_secret: Callable[[], str | None] = get_salt_key,
     ):
         self.redis_cache = redis_cache
         self.wall_clock: Final = wall_clock
+        self.reset_record_secret: Final = reset_record_secret
         self.session_spend_totals: Final = session_spend_totals
         self.accounting_storage_checks = Cadence(accounting_clock)
         self.accounting_delay_alerts = Cadence(accounting_clock)
@@ -965,7 +956,7 @@ class DBSpendUpdateWriter:
         request_fields: Final = _SPEND_METADATA_ADAPTER.validate_python(kwargs or {})
         customer_hierarchy: Final = customer_hierarchy_ids_from_request(request_fields)
         budget_periods: Final = completed_periods(
-            _auth_period_fields(kwargs), end_time, rollover_enabled=litellm.budget_rollover is True
+            auth_period_fields(kwargs), end_time, rollover_enabled=litellm.budget_rollover is True
         )
         if kwargs is not None:
             kwargs[ACCOUNTING_LEDGER_KWARG] = use_ledger  # rebind-ok: spend counters leave ledger windows to the worker
@@ -1031,11 +1022,7 @@ class DBSpendUpdateWriter:
                             **(customer_hierarchy.entities() if customer_hierarchy is not None else {}),
                             "agent_id": payload["agent_id"],
                             "proxy_budget_name": litellm_proxy_budget_name if litellm.max_budget > 0 else None,
-                            **{ledger_period_key(entity): period.end for entity, period in budget_periods.items()},
-                            **{
-                                ledger_duration_key(entity): period.duration
-                                for entity, period in budget_periods.items()
-                            },
+                            **dict(ledger_period_entities(budget_periods)),
                         },
                         model_access_groups=debitable_model_access_groups(
                             get_request_model_access_groups(request_fields), payload["model_id"], llm_router
@@ -2735,6 +2722,7 @@ class DBSpendUpdateWriter:
         period_charges: Final = charges_in(db_spend_update_transactions)
         rollover_enabled: Final = litellm.budget_rollover is True
         reversal_time: Final = self.wall_clock()
+        reset_record_secret: Final = self.reset_record_secret() if period_charges else None
 
         ### UPDATE ORG TABLE ###
         org_list_transactions: Final = db_spend_update_transactions["org_list_transactions"]
@@ -2827,6 +2815,7 @@ class DBSpendUpdateWriter:
                                 period_charges,
                                 rollover_enabled=rollover_enabled,
                                 now=reversal_time,
+                                secret=reset_record_secret,
                             )
                     break
                 except Exception as e:
@@ -2868,6 +2857,7 @@ class DBSpendUpdateWriter:
                                 period_charges,
                                 rollover_enabled=rollover_enabled,
                                 now=reversal_time,
+                                secret=reset_record_secret,
                             )
                     break
                 except Exception as e:
@@ -2976,6 +2966,7 @@ class DBSpendUpdateWriter:
                                 period_charges,
                                 rollover_enabled=rollover_enabled,
                                 now=reversal_time,
+                                secret=reset_record_secret,
                             )
                     break
                 except Exception as e:

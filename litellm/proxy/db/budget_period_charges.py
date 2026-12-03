@@ -2,14 +2,18 @@
 
 A charge names its period only when the request completed before the boundary auth saw for that entity, auth also
 saw the entity's budget duration, and global rollover was off. The commit still increments the full amount, then
-takes the named part back in the same transaction only when the row kept that duration, its boundary moved past the
-named one, that boundary is already in the past, and no rollover would have carried the spend. Only the reset job
-moves a key, user, or team boundary without changing its duration, so an admin schedule edit never qualifies.
+takes the named part back in the same transaction only when the row holds a reset record for that boundary. Only a
+non-rollover reset that actually applied writes the record, in the same statement, signed with the proxy's salt key
+over the table, the entity, and the closed boundary. A copied, edited, or hand-written record never matches, and a
+missing, stale, or malformed one leaves the full charge.
 """
 
-from collections.abc import Iterable, Mapping, Sequence
+import hashlib
+import hmac
+import json
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from itertools import chain, groupby
 from math import isfinite
 from types import MappingProxyType
@@ -18,6 +22,7 @@ from typing import Final, Protocol
 from pydantic import TypeAdapter, ValidationError
 from typing_extensions import LiteralString
 
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.proxy._types import (
     BudgetPeriodCharge,
     BudgetPeriodField,
@@ -26,7 +31,10 @@ from litellm.proxy._types import (
     SpendUpdateQueueItem,
 )
 
-_REVERSAL_WHERE: Final = " AND budget_duration = $4 AND budget_reset_at > $3::timestamp(3)"
+RESET_RECORD_KEY: Final = "litellm_budget_reset"
+_REVERSAL_WHERE: Final = (
+    " AND metadata->'litellm_budget_reset'->>'closed' = $3 AND metadata->'litellm_budget_reset'->>'sig' = $4"
+)
 _SPEND_REVERSAL: Final = " SET spend = spend - $2::text::double precision WHERE "
 
 
@@ -68,13 +76,11 @@ _REVERSAL_SQL: Final[Mapping[BudgetPeriodField, LiteralString]] = MappingProxyTy
         + _SPEND_REVERSAL
         + "token = $1"
         + _REVERSAL_WHERE,
-        "user_list_transactions": 'UPDATE "LiteLLM_UserTable"'
-        + _SPEND_REVERSAL
-        + "user_id = $1 AND rollover_max_budget IS NULL AND rollover_credit IS NULL"
-        + _REVERSAL_WHERE,
+        "user_list_transactions": 'UPDATE "LiteLLM_UserTable"' + _SPEND_REVERSAL + "user_id = $1" + _REVERSAL_WHERE,
         "team_list_transactions": 'UPDATE "LiteLLM_TeamTable"' + _SPEND_REVERSAL + "team_id = $1" + _REVERSAL_WHERE,
     }
 )
+PERIOD_ENTITY_BY_FIELD: Final = MappingProxyType({entity.field: entity for entity in PERIOD_ENTITIES})
 PERIOD_ENTITY_BY_TYPE: Final = MappingProxyType({entity.entity_type: entity for entity in PERIOD_ENTITIES})
 PERIOD_ENTITY_BY_TABLE: Final = MappingProxyType({entity.table: entity for entity in PERIOD_ENTITIES})
 AUTH_PERIOD_KEYS: Final = tuple(
@@ -141,6 +147,53 @@ def canonical_period_end(value: object) -> str | None:
     """The naive-UTC microsecond form, or None for anything that is not a timestamp."""
     parsed: Final = _utc_naive(value)
     return None if parsed is None else parsed.isoformat(timespec="microseconds")
+
+
+def reset_record_boundary(value: object) -> str | None:
+    """The boundary at the millisecond a TIMESTAMP(3) column keeps, rounded half up the way PostgreSQL rounds it."""
+    parsed: Final = _utc_naive(value)
+    if parsed is None:
+        return None
+    try:
+        rounded: Final = parsed + timedelta(microseconds=500)
+    except OverflowError:
+        return None
+    return rounded.replace(microsecond=rounded.microsecond // 1000 * 1000).isoformat(timespec="milliseconds")
+
+
+def _record_signature(secret: str, field: BudgetPeriodField, entity_id: str, boundary: str) -> str:
+    table: Final = PERIOD_ENTITY_BY_FIELD[field].table
+    message: Final = "\x00".join(("litellm-budget-reset", table, entity_id, boundary)).encode()
+    return hmac.new(secret.encode(), message, hashlib.sha256).hexdigest()
+
+
+def budget_reset_record(field: BudgetPeriodField, entity_id: str, closed: object, secret: str | None) -> str | None:
+    """The record a non-rollover reset writes for the boundary it closed, or None when it cannot be signed."""
+    boundary: Final = reset_record_boundary(closed)
+    if not secret or boundary is None:
+        return None
+    return json.dumps({"closed": boundary, "sig": _record_signature(secret, field, entity_id, boundary)})
+
+
+def auth_period_fields(kwargs: Mapping[str, object] | None) -> Mapping[str, object]:
+    """Only the named budget period fields, read without validating the rest of the caller's metadata."""
+    params: Final = as_str_mapping((kwargs or MappingProxyType({})).get("litellm_params")) or MappingProxyType({})
+    buckets: Final = tuple(
+        bucket for name in ("litellm_metadata", "metadata") if (bucket := as_str_mapping(params.get(name))) is not None
+    )
+    return MappingProxyType(
+        {key: next((bucket[key] for bucket in buckets if key in bucket), None) for key in AUTH_PERIOD_KEYS}
+    )
+
+
+def ledger_period_entities(periods: Mapping[str, BudgetPeriod]) -> tuple[tuple[str, str], ...]:
+    """The pairs a ledger row's accounting entities carry for each named period."""
+    return tuple(
+        chain.from_iterable(
+            ((ledger_period_key(entity), period.end), (ledger_duration_key(entity), period.duration))
+            for entity, period in periods.items()
+        )
+    )
 
 
 def budget_period(end: object, duration: object) -> BudgetPeriod | None:
@@ -299,17 +352,26 @@ def queue_period_reversals(
     *,
     rollover_enabled: bool,
     now: datetime,
+    secret: str | None,
 ) -> None:
     """Runs after the batch's increments, so each reversal only takes back spend this batch just added."""
     current: Final = canonical_period_end(now)
-    if rollover_enabled or current is None or not charges:
+    if rollover_enabled or current is None or not secret or not charges:
         return
-    for charge in consistent_charges(charges, field, totals):
-        if charge["budget_period_end"] < current:
-            batcher.execute_raw(
-                _REVERSAL_SQL[field],
-                charge["entity_id"],
-                repr(charge["spend"]),
-                charge["budget_period_end"],
-                charge["budget_duration"],
-            )
+    for charge, boundary in _closed_charges(consistent_charges(charges, field, totals), current):
+        batcher.execute_raw(
+            _REVERSAL_SQL[field],
+            charge["entity_id"],
+            repr(charge["spend"]),
+            boundary,
+            _record_signature(secret, field, charge["entity_id"], boundary),
+        )
+
+
+def _closed_charges(charges: Iterable[BudgetPeriodCharge], current: str) -> Iterator[tuple[BudgetPeriodCharge, str]]:
+    return (
+        (charge, boundary)
+        for charge in charges
+        if (boundary := reset_record_boundary(charge["budget_period_end"])) is not None
+        and charge["budget_period_end"] < current
+    )

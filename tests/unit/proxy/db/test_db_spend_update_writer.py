@@ -29,9 +29,14 @@ from litellm.integrations.customer_budget_webhook import CustomerBudgetWebhook
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.tool_fields import truncate_tool_name
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
-from litellm.proxy._types import DailyTagSpendTransaction, Litellm_EntityType, SpendUpdateQueueItem
+from litellm.proxy._types import (
+    BudgetPeriodField,
+    DailyTagSpendTransaction,
+    Litellm_EntityType,
+    SpendUpdateQueueItem,
+)
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
-from litellm.proxy.db.budget_period_charges import completed_periods
+from litellm.proxy.db.budget_period_charges import budget_reset_record, completed_periods
 from litellm.proxy.db.db_spend_update_writer import (
     _SPEND_TABLE_COMMIT_ORDER,
     _TEAM_ADVISORY_LOCK_SQL,
@@ -6868,37 +6873,58 @@ def _updated_table(sql: str) -> str:
     return sql.split('"')[1]
 
 
+_RESET_SECRET: Final = "reset-record-test-secret"
+
+
+def _recorded(field: BudgetPeriodField, entity_id: str, closed: datetime) -> tuple[str, str]:
+    record: Final = budget_reset_record(field, entity_id, closed, _RESET_SECRET)
+    assert record is not None
+    decoded: Final = json.loads(record)
+    return decoded["closed"], decoded["sig"]
+
+
 _PERIOD_ONE_REVERSALS: Final = {
-    ("LiteLLM_VerificationToken", "key", "2.0", _PERIOD_ONE_END, "30d"),
-    ("LiteLLM_UserTable", "user", "3.0", _PERIOD_ONE_END, "30d"),
-    ("LiteLLM_TeamTable", "team", "2.0", _PERIOD_ONE_END, "30d"),
+    ("LiteLLM_VerificationToken", "key", "2.0", *_recorded("key_list_transactions", "key", _PERIOD_ONE)),
+    ("LiteLLM_UserTable", "user", "3.0", *_recorded("user_list_transactions", "user", _PERIOD_ONE)),
+    ("LiteLLM_TeamTable", "team", "2.0", *_recorded("team_list_transactions", "team", _PERIOD_ONE)),
 }
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "now, rollover, reversals",
+    "now, rollover, secret, reversals",
     [
         pytest.param(
             _PERIOD_TWO + timedelta(seconds=1),
             False,
-            _PERIOD_ONE_REVERSALS | {("LiteLLM_VerificationToken", "key", "3.0", _PERIOD_TWO_END, "30d")},
+            _RESET_SECRET,
+            _PERIOD_ONE_REVERSALS
+            | {("LiteLLM_VerificationToken", "key", "3.0", *_recorded("key_list_transactions", "key", _PERIOD_TWO))},
             id="both boundaries passed",
         ),
-        pytest.param(_PERIOD_ONE + timedelta(seconds=1), False, _PERIOD_ONE_REVERSALS, id="second boundary ahead"),
-        pytest.param(_PERIOD_ONE, False, set(), id="at the boundary"),
-        pytest.param(_PERIOD_TWO + timedelta(seconds=1), True, set(), id="global rollover carries closed spend"),
+        pytest.param(
+            _PERIOD_ONE + timedelta(seconds=1), False, _RESET_SECRET, _PERIOD_ONE_REVERSALS, id="second boundary ahead"
+        ),
+        pytest.param(_PERIOD_ONE, False, _RESET_SECRET, set(), id="at the boundary"),
+        pytest.param(
+            _PERIOD_TWO + timedelta(seconds=1), True, _RESET_SECRET, set(), id="global rollover carries closed spend"
+        ),
+        pytest.param(_PERIOD_TWO + timedelta(seconds=1), False, None, set(), id="no salt key to check a reset record"),
     ],
 )
 async def test_closed_period_spend_is_taken_back_from_the_resettable_counter_after_the_full_increment(
-    monkeypatch: pytest.MonkeyPatch, now: datetime, rollover: bool, reversals: set[tuple[str, ...]]
+    monkeypatch: pytest.MonkeyPatch,
+    now: datetime,
+    rollover: bool,
+    secret: str | None,
+    reversals: set[tuple[str, ...]],
 ) -> None:
     monkeypatch.setattr(litellm, "budget_rollover", rollover)
     batcher: Final = MagicMock()
     prisma: Final = MagicMock()
     prisma.db.tx = MagicMock(return_value=_good_tx(batcher))
 
-    await DBSpendUpdateWriter(wall_clock=lambda: now)._commit_spend_updates_to_db(
+    await DBSpendUpdateWriter(wall_clock=lambda: now, reset_record_secret=lambda: secret)._commit_spend_updates_to_db(
         prisma_client=prisma,
         n_retry_times=0,
         proxy_logging_obj=MagicMock(),

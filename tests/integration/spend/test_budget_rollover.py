@@ -1,4 +1,5 @@
-from collections.abc import Iterator
+import json
+from collections.abc import Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
@@ -14,9 +15,13 @@ from pydantic import JsonValue, TypeAdapter
 
 import litellm
 from litellm.models.budget import LiteLLM_BudgetTableFull
+from litellm.proxy._types import BudgetPeriodField, LiteLLM_TeamTable, LiteLLM_UserTable, LiteLLM_VerificationToken
+from litellm.proxy.common_utils.reset_budget_job import ResetBudgetJob, _RowReset
+from litellm.proxy.db.budget_period_charges import budget_reset_record
 from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
-from litellm.proxy.common_utils.reset_budget_job import ResetBudgetJob
+from litellm.proxy.utils import PrismaClient
 from litellm.repositories.budget_repository import BudgetRepository
+from litellm.repositories.unit_of_work import spend_reset_unit_of_work
 from tests.integration._support.prisma_clients import connected_proxy_prisma
 
 _FAST_RESET_TICK: Final = MappingProxyType(
@@ -514,7 +519,69 @@ def test_budget_info_preserves_the_utc_timestamp_format(rollover_proxy: Gateway)
         assert [row["budget_reset_at"] for row in budgets] == [reset_at], budgets
 
 
-async def test_a_late_charge_from_a_closed_budget_period_stays_out_of_the_period_after_it(
+_RESET_SECRET: Final = "integration-reset-record-secret"
+_CLOSED: Final = datetime(2030, 1, 1, tzinfo=timezone.utc)
+_EARLIER: Final = datetime(2029, 12, 1, tzinfo=timezone.utc)
+_NEXT: Final = datetime(2030, 1, 31, tzinfo=timezone.utc)
+_FLUSHED_AT: Final = datetime(2030, 1, 15, tzinfo=timezone.utc)
+_UNRELATED_METADATA: Final = '{"note": "kept"}'
+
+
+def _late_charge(field: str, entity_id: str) -> dict[str, object]:
+    return {
+        "field": field,
+        "entity_id": entity_id,
+        "budget_period_end": "2030-01-01T00:00:00.000000",
+        "budget_duration": "30d",
+        "spend": 2.0,
+    }
+
+
+async def _flush_late_charges(
+    client: PrismaClient, keys: Sequence[str] = (), users: Sequence[str] = (), teams: Sequence[str] = ()
+) -> None:
+    writer: Final = DBSpendUpdateWriter(wall_clock=lambda: _FLUSHED_AT, reset_record_secret=lambda: _RESET_SECRET)
+    await writer._commit_spend_updates_to_db(
+        prisma_client=client,
+        n_retry_times=0,
+        proxy_logging_obj=client.proxy_logging_obj,
+        db_spend_update_transactions={
+            "user_list_transactions": dict.fromkeys(users, 2.0),
+            "end_user_list_transactions": {},
+            "key_list_transactions": dict.fromkeys(keys, 2.0),
+            "team_list_transactions": dict.fromkeys(teams, 2.0),
+            "team_member_list_transactions": {},
+            "org_list_transactions": {},
+            "org_member_list_transactions": {},
+            "project_list_transactions": {},
+            "tag_list_transactions": {},
+            "agent_list_transactions": {},
+            "model_access_group_list_transactions": {},
+            "customer_org_list_transactions": {},
+            "customer_team_list_transactions": {},
+            "customer_member_list_transactions": {},
+            "budget_period_charges": (
+                *(_late_charge("key_list_transactions", key) for key in keys),
+                *(_late_charge("user_list_transactions", user) for user in users),
+                *(_late_charge("team_list_transactions", team) for team in teams),
+            ),
+        },
+    )
+
+
+def _reset_record(field: BudgetPeriodField, entity_id: str, closed: datetime) -> str:
+    record: Final = budget_reset_record(field, entity_id, closed, _RESET_SECRET)
+    assert record is not None
+    return record
+
+
+def _key_reset(token: str, spend_decrement: float, expected: datetime) -> _RowReset[LiteLLM_VerificationToken]:
+    return _RowReset(
+        LiteLLM_VerificationToken(token=token, budget_reset_at=_NEXT, spend=0.0), spend_decrement, expected
+    )
+
+
+async def test_a_late_charge_is_taken_back_only_after_a_signed_reset_closed_its_period(
     rollover_proxy: Gateway, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     proxy: Final = rollover_proxy
@@ -522,103 +589,183 @@ async def test_a_late_charge_from_a_closed_budget_period_stays_out_of_the_period
     monkeypatch.setenv("DATABASE_URL", proxy.database_url)
     monkeypatch.delenv("DATABASE_URL_READ_REPLICA", raising=False)
     monkeypatch.setattr(litellm, "budget_rollover", False)
-    closed_end: Final = "2030-01-01T00:00:00.000000"
-    unrounded_end: Final = "2030-01-10T00:00:00.000600"
-    open_end: Final = "2030-01-20T00:00:00.000000"
-    next_end: Final = "2030-02-01T00:00:00"
     with proxy.scenario() as scenario:
-        token: Final = sha256(scenario.key().encode()).hexdigest()
-        user: Final = scenario.user()
-        rollover_user: Final = scenario.user()
-        advanced_team: Final = scenario.team()
-        unreset_team: Final = scenario.team()
-        rescheduled_team: Final = scenario.team()
-        rounded_team: Final = scenario.team()
-        write_rows(
-            "UPDATE \"LiteLLM_VerificationToken\" SET spend = 0, total_spend = 0, budget_duration = '30d', "
-            "budget_reset_at = %s WHERE token = %s",
-            (next_end, token),
-        )
-        write_rows(
-            "UPDATE \"LiteLLM_UserTable\" SET spend = 0, budget_duration = '30d', budget_reset_at = %s, "
-            "rollover_max_budget = NULL, rollover_credit = NULL WHERE user_id = %s",
-            (next_end, user),
-        )
-        write_rows(
-            "UPDATE \"LiteLLM_UserTable\" SET spend = 0, budget_duration = '30d', budget_reset_at = %s, "
-            "max_budget = 10, rollover_max_budget = 20 WHERE user_id = %s",
-            (next_end, rollover_user),
-        )
-        for reset_at, duration, team in (
-            (next_end, "30d", advanced_team),
-            (closed_end, "30d", unreset_team),
-            (next_end, "90d", rescheduled_team),
-            (unrounded_end, "30d", rounded_team),
-        ):
+        names: Final = ("reset", "zero", "admin", "forged", "copied", "mismatch", "rolled_back", "old_worker")
+        keys: Final = {name: sha256(scenario.key().encode()).hexdigest() for name in names}
+        for name, token in keys.items():
             write_rows(
-                'UPDATE "LiteLLM_TeamTable" SET spend = 0, budget_duration = %s, budget_reset_at = %s '
-                "WHERE team_id = %s",
-                (duration, reset_at, team),
+                "UPDATE \"LiteLLM_VerificationToken\" SET spend = %s, total_spend = 0, budget_duration = '30d', "
+                "budget_reset_at = %s, metadata = %s::jsonb WHERE token = %s",
+                ("0" if name == "zero" else "99", "2030-01-01T00:00:00", _UNRELATED_METADATA, token),
             )
-
-        def charge(field: str, entity_id: str, period_end: str) -> dict[str, object]:
-            return {
-                "field": field,
-                "entity_id": entity_id,
-                "budget_period_end": period_end,
-                "budget_duration": "30d",
-                "spend": 2.0,
-            }
-
-        writer: Final = DBSpendUpdateWriter(wall_clock=lambda: datetime(2030, 1, 15, tzinfo=timezone.utc))
-        async with connected_proxy_prisma() as client:
-            await writer._commit_spend_updates_to_db(
-                prisma_client=client,
-                n_retry_times=0,
-                proxy_logging_obj=client.proxy_logging_obj,
-                db_spend_update_transactions={
-                    "user_list_transactions": {user: 2.0, rollover_user: 2.0},
-                    "end_user_list_transactions": {},
-                    "key_list_transactions": {token: 2.0},
-                    "team_list_transactions": {
-                        advanced_team: 2.0,
-                        unreset_team: 2.0,
-                        rescheduled_team: 2.0,
-                        rounded_team: 2.0,
-                    },
-                    "team_member_list_transactions": {},
-                    "org_list_transactions": {},
-                    "org_member_list_transactions": {},
-                    "project_list_transactions": {},
-                    "tag_list_transactions": {},
-                    "agent_list_transactions": {},
-                    "model_access_group_list_transactions": {},
-                    "customer_org_list_transactions": {},
-                    "customer_team_list_transactions": {},
-                    "customer_member_list_transactions": {},
-                    "budget_period_charges": (
-                        charge("key_list_transactions", token, closed_end),
-                        charge("user_list_transactions", user, closed_end),
-                        charge("user_list_transactions", rollover_user, closed_end),
-                        charge("team_list_transactions", advanced_team, open_end),
-                        charge("team_list_transactions", unreset_team, closed_end),
-                        charge("team_list_transactions", rescheduled_team, closed_end),
-                        charge("team_list_transactions", rounded_team, unrounded_end),
-                    ),
-                },
-            )
-
-        assert proxy.rows('SELECT spend, total_spend FROM "LiteLLM_VerificationToken" WHERE token = %s', (token,)) == [
-            {"spend": 0.0, "total_spend": 2.0}
-        ]
-        assert proxy.rows(
-            'SELECT user_id, spend FROM "LiteLLM_UserTable" WHERE user_id IN (%s, %s) ORDER BY spend',
-            (user, rollover_user),
-        ) == [{"user_id": user, "spend": 0.0}, {"user_id": rollover_user, "spend": 2.0}]
-        assert (
-            proxy.rows(
-                'SELECT spend FROM "LiteLLM_TeamTable" WHERE team_id IN (%s, %s, %s, %s)',
-                (advanced_team, unreset_team, rescheduled_team, rounded_team),
-            )
-            == [{"spend": 2.0}] * 4
+        write_rows(
+            'UPDATE "LiteLLM_VerificationToken" SET budget_reset_at = %s WHERE token = %s',
+            ("2030-01-31T00:00:00", keys["admin"]),
         )
+        genuine: Final = _reset_record("key_list_transactions", keys["reset"], _CLOSED)
+        forged: Final = json.dumps({"closed": "2030-01-01T00:00:00.000", "sig": "0" * 64})
+        write_rows(
+            'UPDATE "LiteLLM_VerificationToken" SET budget_reset_at = %s, '
+            "metadata = jsonb_set(metadata, '{litellm_budget_reset}', %s::jsonb) WHERE token = %s",
+            ("2030-01-31T00:00:00", forged, keys["forged"]),
+        )
+        write_rows(
+            'UPDATE "LiteLLM_VerificationToken" SET budget_reset_at = %s, '
+            "metadata = jsonb_set(metadata, '{litellm_budget_reset}', %s::jsonb) WHERE token = %s",
+            ("2030-01-31T00:00:00", genuine, keys["copied"]),
+        )
+        write_rows(
+            'UPDATE "LiteLLM_VerificationToken" SET spend = 0, budget_reset_at = %s, '
+            "metadata = jsonb_set(metadata, '{litellm_budget_reset}', %s::jsonb) WHERE token = %s",
+            (
+                "2030-01-31T00:00:00",
+                _reset_record("key_list_transactions", keys["old_worker"], _EARLIER),
+                keys["old_worker"],
+            ),
+        )
+
+        async with connected_proxy_prisma() as client:
+            job: Final = ResetBudgetJob(client.proxy_logging_obj, client, reset_record_secret=lambda: _RESET_SECRET)
+            await job._write_key_reset_updates(
+                (
+                    _key_reset(keys["reset"], 99.0, _CLOSED),
+                    _key_reset(keys["zero"], 0.0, _CLOSED),
+                    _key_reset(keys["mismatch"], 99.0, _EARLIER),
+                )
+            )
+            with pytest.raises(RuntimeError):
+                async with spend_reset_unit_of_work(client.db.batch_) as uow:
+                    uow.keys.queue_spend_reset(
+                        token=keys["rolled_back"],
+                        budget_reset_at=_NEXT,
+                        spend_decrement=99.0,
+                        expected_reset_at=_CLOSED,
+                        reset_record=_reset_record("key_list_transactions", keys["rolled_back"], _CLOSED),
+                    )
+                    raise RuntimeError("the reset batch fails before it commits")
+            await _flush_late_charges(client, keys=tuple(keys.values()))
+
+        spend: Final = {
+            name: proxy.rows(
+                "SELECT spend, total_spend, metadata->>'note' AS note FROM \"LiteLLM_VerificationToken\" "
+                "WHERE token = %s",
+                (token,),
+            )[0]
+            for name, token in keys.items()
+        }
+        assert {name: row["spend"] for name, row in spend.items()} == {
+            "reset": 0.0,
+            "zero": 0.0,
+            "admin": 101.0,
+            "forged": 101.0,
+            "copied": 101.0,
+            "mismatch": 101.0,
+            "rolled_back": 101.0,
+            "old_worker": 2.0,
+        }
+        assert {row["total_spend"] for row in spend.values()} == {2.0}
+        assert {row["note"] for row in spend.values()} == {"kept"}
+
+
+async def test_users_and_teams_keep_late_charges_unless_a_plain_reset_signed_their_period(
+    rollover_proxy: Gateway, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proxy: Final = rollover_proxy
+    assert proxy.database_url is not None
+    monkeypatch.setenv("DATABASE_URL", proxy.database_url)
+    monkeypatch.delenv("DATABASE_URL_READ_REPLICA", raising=False)
+    monkeypatch.setattr(litellm, "budget_rollover", False)
+    with proxy.scenario() as scenario:
+        plain_user: Final = scenario.user()
+        credit_user: Final = scenario.user()
+        teams: Final = {name: scenario.team() for name in ("plain", "rollover", "list_metadata", "null_metadata")}
+        for user in (plain_user, credit_user):
+            write_rows(
+                "UPDATE \"LiteLLM_UserTable\" SET spend = 9, budget_duration = '30d', budget_reset_at = %s, "
+                "max_budget = 10, rollover_max_budget = %s, metadata = jsonb_set(%s::jsonb, "
+                "'{litellm_budget_reset}', %s::jsonb) WHERE user_id = %s",
+                (
+                    "2030-01-01T00:00:00",
+                    "20" if user == credit_user else "10",
+                    _UNRELATED_METADATA,
+                    _reset_record("user_list_transactions", user, _CLOSED if user == credit_user else _EARLIER),
+                    user,
+                ),
+            )
+        for name, team in teams.items():
+            write_rows(
+                "UPDATE \"LiteLLM_TeamTable\" SET spend = 99, max_budget = 100, budget_duration = '30d', "
+                "budget_reset_at = %s, metadata = %s::jsonb WHERE team_id = %s",
+                (
+                    "2030-01-01T00:00:00",
+                    {
+                        "list_metadata": "[1, 2]",
+                        "null_metadata": "null",
+                        "rollover": json.dumps(
+                            {"litellm_budget_reset": json.loads(_reset_record("team_list_transactions", team, _CLOSED))}
+                        ),
+                    }.get(name, _UNRELATED_METADATA),
+                    team,
+                ),
+            )
+
+        async with connected_proxy_prisma() as client:
+            job: Final = ResetBudgetJob(client.proxy_logging_obj, client, reset_record_secret=lambda: _RESET_SECRET)
+            await job._write_user_reset_updates(
+                tuple(
+                    _RowReset(
+                        LiteLLM_UserTable(
+                            user_id=user,
+                            budget_reset_at=_NEXT,
+                            spend=0.0,
+                            max_budget=10.0,
+                            rollover_max_budget=20.0 if user == credit_user else 10.0,
+                            budget_duration="30d",
+                        ),
+                        9.0,
+                        _CLOSED,
+                    )
+                    for user in (plain_user, credit_user)
+                )
+            )
+            plain_teams: Final = tuple(team for name, team in teams.items() if name != "rollover")
+            await job._write_team_reset_updates(
+                tuple(
+                    _RowReset(LiteLLM_TeamTable(team_id=team, budget_reset_at=_NEXT, spend=0.0), 99.0, _CLOSED)
+                    for team in plain_teams
+                )
+            )
+            monkeypatch.setattr(litellm, "budget_rollover", True)
+            await job._write_team_reset_updates(
+                (
+                    _RowReset(
+                        LiteLLM_TeamTable(team_id=teams["rollover"], budget_reset_at=_NEXT, spend=0.0),
+                        99.0,
+                        _CLOSED,
+                    ),
+                )
+            )
+            monkeypatch.setattr(litellm, "budget_rollover", False)
+            await _flush_late_charges(client, users=(plain_user, credit_user), teams=tuple(teams.values()))
+
+        assert proxy.rows(
+            "SELECT user_id, spend, metadata->>'note' AS note FROM \"LiteLLM_UserTable\" WHERE user_id IN (%s, %s) "
+            "ORDER BY spend",
+            (plain_user, credit_user),
+        ) == [
+            {"user_id": plain_user, "spend": 0.0, "note": "kept"},
+            {"user_id": credit_user, "spend": 2.0, "note": "kept"},
+        ]
+        team_rows: Final = {
+            name: proxy.rows(
+                'SELECT spend, metadata::text AS metadata FROM "LiteLLM_TeamTable" WHERE team_id = %s', (team,)
+            )[0]
+            for name, team in teams.items()
+        }
+        assert {name: row["spend"] for name, row in team_rows.items()} == {
+            "plain": 0.0,
+            "rollover": 2.0,
+            "list_metadata": 2.0,
+            "null_metadata": 2.0,
+        }
+        assert (team_rows["list_metadata"]["metadata"], team_rows["null_metadata"]["metadata"]) == ("[1, 2]", "null")
